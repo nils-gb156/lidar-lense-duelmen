@@ -43,7 +43,5 @@ Xue, L., Gao, M., Xing, C., Martín-Martín, R., Wu, J., Xiong, C., Xu, R., Nieb
 
 ## Models used, papers not read yet
 Weights used for the DOP embeddings; the corresponding papers have not been read and summarised yet:
-- RemoteCLIP (weights: Hugging Face `chendelong/RemoteCLIP`)
 - GeoRSCLIP, RS5M dataset (weights: Hugging Face `Zilun/GeoRSCLIP`)
 - SkyCLIP, SkyScript dataset (weights: SkyScript release, `SkyCLIP_ViT_L14_top30pct`)
-- DOFA-CLIP (weights: Hugging Face `earthflow/GeoLB-ViT-B-16-SigLIP-All-EO`)

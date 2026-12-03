@@ -11,9 +11,7 @@ Output: data/embeddings/search/<backbone>/<query>.png    contact sheet of the to
 Usage:
     python pipeline/04_embed/search_dop.py "wind turbine"
     python pipeline/04_embed/search_dop.py "solar panels" "forest" -k 24 --backbone georsclip_vith14
-    python pipeline/04_embed/search_dop.py "church" --emb data/embeddings/dop_image_embeddings_openclip_vitb32_test.npz
-
-dofaclip embeddings can only be searched in the separate DOFA-CLIP environment (see embed_dofaclip.py).
+    python pipeline/04_embed/search_dop.py "church" --emb data/embeddings/dop_image_embeddings_georsclip_vith14_test.npz
 """
 
 import argparse
@@ -56,8 +54,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("queries", nargs="+", help="text queries, e.g. 'wind turbine'")
     ap.add_argument("-k", type=int, default=12, help="number of hits (default 12)")
-    ap.add_argument("--backbone", default="openclip_vitb32",
-                    help="embedding set <family>_<variant> (default openclip_vitb32)")
+    ap.add_argument("--backbone", default="georsclip_vith14",
+                    help="embedding set <family>_<variant> (default georsclip_vith14, the teacher)")
     ap.add_argument("--emb", type=Path, help="embeddings file, overrides --backbone")
     ap.add_argument("--no-template", action="store_true", help=f"use the query as is, not '{PROMPT_TEMPLATE}'")
     args = ap.parse_args()

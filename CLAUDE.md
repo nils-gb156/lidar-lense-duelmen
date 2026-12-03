@@ -66,7 +66,6 @@ Verified facts about the source data:
 - Activate: `conda activate pcsearch`. Run scripts in the activated env or via `conda run -n pcsearch ...`.
 - PROJ conflict with a local PostGIS installation: `PROJ_LIB` and `PROJ_DATA` must be empty in the env (`conda env config vars set PROJ_LIB= PROJ_DATA=`). Calling `anaconda3\envs\pcsearch\python.exe` directly brings the `proj.db` error back.
 - JPEG2000 needs `GDAL_DRIVER_PATH`, which `conda activate` sets. VS Code kernels may start without it ("plugin gdal_JP2OpenJPEG.dll is not available"): start VS Code from the activated env (`conda activate pcsearch; code .`, VS Code fully closed before) or use `jupyter lab` from the activated prompt.
-- DOFA-CLIP needs a fork of open_clip in a separate env; its text embeddings are cached in `data/embeddings/text_cache/` (see `pipeline/04_embed/embed_dofaclip.py`).
 - Encoder repos pin old stacks (ULIP: Python 3.7, torch 1.10; OpenShape: Python 3.9, torch 1.12, MinkowskiEngine/DGL). `pcsearch` stays on Python 3.11; encoder code runs here with relaxed pins (pure-PyTorch backbones) or separately on Colab.
 - Local GPU: NVIDIA GeForce MX550, 2 GB VRAM: enough for CLIP inference and tests, NOT for training. Training runs on Colab or a university GPU.
 - Web app: Node.js LTS and pnpm (Open Pioneer Trails conventions).

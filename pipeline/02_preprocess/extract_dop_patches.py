@@ -42,18 +42,6 @@ META = IMG_DIR / "meta.json"
 # allowed deviation (in pixels) between a patch edge and the DOP pixel grid
 PIXEL_TOL = 1e-6
 
-# CLIP model the crops are made for (ViT-B-32 takes 224 x 224 px input)
-# NOTE: this block only goes into meta.json. It still describes the early ViT-B-32 setup;
-# the project teacher is now GeoRSCLIP ViT-H/14 (see CLAUDE.md), so these entries are
-# outdated documentation and do not influence how the crops are made (--size does).
-CLIP_META = {
-    "clip_library": "open_clip", # The Python library that loads the model (open re-implementation of CLIP)
-    "clip_arch": "ViT-B-32", # Model architecture: Vision Transformer, “Base” size, the image is cut into 32 × 32 px pieces
-    "clip_pretrained": "laion2b_s34b_b79k", # Which trained weights: trained on LAION-2B (2 billion image-text pairs), 34 billion samples seen, batch size 79k
-    "embedding_dim": 512, # Length of each vector that CLIP outputs (image and text)
-    "prompt_template": "an aerial photo of {}", # Sentence the search word is put into before the text encoder; {} is replaced by e.g. “solar park”
-}
-
 
 def save_jpeg(img: Image.Image, path: Path, quality: int) -> None:
     """Write atomically: save to <name>.part, then rename.
@@ -148,7 +136,6 @@ def main() -> None:
         "dop_years": sorted(int(y) for y in patches["dop_year"].unique()),
         "crs": str(patches.crs),
         "layout": "<tile>/<patch_id>.jpg",
-        **CLIP_META,
     }
     # existing crops were made with other settings -> mixing sizes would be inconsistent
     if META.exists() and not args.force:

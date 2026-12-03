@@ -15,12 +15,7 @@ Output: data/embeddings/compare/<nn>_<query>.png
 Usage:
     python pipeline/04_embed/compare_backbones.py
     python pipeline/04_embed/compare_backbones.py --queries "church" "forest"
-    python pipeline/04_embed/compare_backbones.py --only openclip_vitb32 georsclip_vith14
-    python pipeline/04_embed/compare_backbones.py --text-cache-only --only dofaclip_vitb16
-
-dofaclip needs the DOFA-CLIP fork of open_clip (see embed_dofaclip.py). Run it once in the
-dofaclip environment with --text-cache-only --only dofaclip_vitb16; afterwards the normal
-run in pcsearch reads its cached text embeddings and needs no fork.
+    python pipeline/04_embed/compare_backbones.py --only openclip_vith14 georsclip_vith14
 
 Text models that are not cached yet are downloaded or loaded on the first run (several GB for
 the large models); run it on the machine that already has the weights, then the small
@@ -168,7 +163,7 @@ def draw_query(path: Path, query: str, prompt: str, results: dict, tiles: pd.Ser
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--queries", nargs="+", default=QUERIES, help="text queries (default: the list in this script)")
-    ap.add_argument("--only", nargs="+", help="only these backbones, e.g. openclip_vitb32 georsclip_vith14")
+    ap.add_argument("--only", nargs="+", help="only these backbones, e.g. openclip_vith14 georsclip_vith14")
     ap.add_argument("--no-template", action="store_true", help=f"use the queries as is, not '{PROMPT_TEMPLATE}'")
     ap.add_argument("--text-cache-only", action="store_true", help="only fill the text embedding cache, no pictures")
     args = ap.parse_args()

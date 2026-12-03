@@ -1,7 +1,7 @@
-"""Loaders for the CLIP-like backbones that are compared on the DOP patches.
+"""Loaders for the three CLIP-like backbones that are compared on the DOP patches.
 
-Every backbone has a family (code + weights source) and one or more variants
-(model size / checkpoint). A backbone provides:
+Every backbone has a family (code + weights source) and one variant (model size / checkpoint).
+A backbone provides:
 
     preprocess(PIL image) -> tensor      image transform of that model
     encode_image(batch)   -> (B, D)      L2-normalised float32 on the CPU  (mode "image")
@@ -10,12 +10,10 @@ Every backbone has a family (code + weights source) and one or more variants
 Image and text embeddings of one search must come from the same backbone, so the
 embedding files store family and variant and search_dop.py reloads exactly those.
 
-Family      Code                          Weights
-openclip    open_clip                     LAION-2B pretrained tags (open_clip downloads them)
-georsclip   open_clip                     Zilun/GeoRSCLIP (HF), RS5M checkpoints
-remoteclip  open_clip                     chendelong/RemoteCLIP (HF)
-skyclip     open_clip                     SkyScript S3 bucket (zip, downloaded to data/cache/weights/)
-dofaclip    DOFA-CLIP fork of open_clip   earthflow/GeoLB-ViT-B-16-SigLIP-All-EO (HF)
+Backbone                  Code        Weights
+openclip_vith14           open_clip   LAION-2B pretrained tag laion2b_s32b_b79k (open_clip downloads it)
+georsclip_vith14          open_clip   Zilun/GeoRSCLIP (HF), RS5M checkpoint  <- the teacher (CLAUDE.md)
+skyclip_vitl14_top30pct   open_clip   SkyScript S3 bucket (zip, downloaded to data/cache/weights/)
 
 The licences of the pretrained weights have NOT been checked yet (CLAUDE.md rule 8).
 """
@@ -38,32 +36,18 @@ import torch.nn.functional as F
 
 # variant -> (open_clip architecture, pretrained tag)
 OPENCLIP = {
-    "vitb32": ("ViT-B-32", "laion2b_s34b_b79k"),
-    "vitl14": ("ViT-L-14", "laion2b_s32b_b82k"),
     "vith14": ("ViT-H-14", "laion2b_s32b_b79k"),
 }
-# variant -> (open_clip architecture, checkpoint name RS5M_<name>.pt). The ViT-B-32 checkpoint
-# was fine-tuned from the OpenAI weights, which use QuickGELU.
+# variant -> (open_clip architecture, checkpoint name RS5M_<name>.pt)
 GEORSCLIP = {
     "vith14": ("ViT-H-14", "ViT-H-14"),
-    "vitb32": ("ViT-B-32-quickgelu", "ViT-B-32"),
-}
-# variant -> open_clip architecture (checkpoint RemoteCLIP-<arch>.pt)
-REMOTECLIP = {
-    "vitl14": "ViT-L-14",
-    "vitb32": "ViT-B-32",
 }
 # variant -> (open_clip architecture, zip name on the SkyScript bucket, force QuickGELU).
-# The ViT-L-14 models were initialised from the OpenAI weights (see the SkyScript notebooks).
+# The ViT-L-14 model was initialised from the OpenAI weights (see the SkyScript notebooks).
 SKYCLIP_URL = "https://opendatasharing.s3.us-west-2.amazonaws.com/SkyScript/ckpt/{name}.zip"
 SKYCLIP = {
     "vitl14_top30pct": ("ViT-L-14", "SkyCLIP_ViT_L14_top30pct", True),
-    "vitl14_top50pct": ("ViT-L-14", "SkyCLIP_ViT_L14_top50pct", True),
-    "vitb32_top50pct": ("ViT-B-32", "SkyCLIP_ViT_B32_top50pct", False),
 }
-# variant -> Hugging Face repo with an open_clip config
-DOFACLIP = {"vitb16": "hf-hub:earthflow/GeoLB-ViT-B-16-SigLIP-All-EO"}
-DOFA_WAVELENGTHS_UM = [0.665, 0.560, 0.490]  # R, G, B centre wavelengths as in the DOFA-CLIP demo
 
 
 @dataclass
@@ -161,16 +145,6 @@ def load_georsclip(variant: str, mode: str, device: str) -> Backbone:
     return _finish("georsclip", variant, model, preprocess, open_clip.get_tokenizer(arch), info, mode, device)
 
 
-def load_remoteclip(variant: str, mode: str, device: str) -> Backbone:
-    arch = REMOTECLIP[variant]
-    model, _, preprocess = open_clip.create_model_and_transforms(arch)
-    path = _hf_file("chendelong/RemoteCLIP", f"RemoteCLIP-{arch}.pt")
-    _load_state_dict(model, path, strict_unexpected=True)
-    info = {**_base_info(), "clip_arch": arch, "clip_pretrained": f"RemoteCLIP-{arch}.pt",
-            "weights_source": "huggingface.co/chendelong/RemoteCLIP"}
-    return _finish("remoteclip", variant, model, preprocess, open_clip.get_tokenizer(arch), info, mode, device)
-
-
 def _download(url: str, dest: Path, retries: int = 30) -> None:
     """Download with resume: a dropped connection continues from the .part file."""
     part = dest.with_name(dest.name + ".part")
@@ -229,44 +203,10 @@ def load_skyclip(variant: str, mode: str, device: str) -> Backbone:
     return _finish("skyclip", variant, model, preprocess, open_clip.get_tokenizer(arch), info, mode, device)
 
 
-def load_dofaclip(variant: str, mode: str, device: str) -> Backbone:
-    repo = DOFACLIP[variant]
-    try:
-        model, preprocess = open_clip.create_model_from_pretrained(repo)
-    except Exception as e:
-        if "dofa" in str(e).lower():
-            raise RuntimeError(
-                "DOFA-CLIP needs the DOFA-CLIP fork of open_clip, which replaces the normal open_clip. "
-                "Use a separate environment:  git clone https://github.com/xiong-zhitong/DOFA-CLIP  and  "
-                "pip install -e DOFA-CLIP/open_clip transformers sentencepiece einops"
-            ) from e
-        raise
-    tokenizer = open_clip.get_tokenizer(repo)
-    inner = getattr(tokenizer, "tokenizer", None)
-    if inner is not None and not hasattr(inner, "batch_encode_plus"):
-        inner.batch_encode_plus = inner.__call__  # the fork still calls it, transformers 5 removed it
-    info = {**_base_info(), "clip_arch": "dofa_vit_base_patch16_siglip_224", "clip_pretrained": repo,
-            "weights_source": "huggingface.co/earthflow/GeoLB-ViT-B-16-SigLIP-All-EO",
-            "wavelengths_um": DOFA_WAVELENGTHS_UM, "note": "DOFA-CLIP fork of open_clip"}
-    bb = Backbone(f"dofaclip_{variant}", "dofaclip", variant, info, preprocess)
-    if mode == "image":
-        trunk = model.visual.trunk.to(device).eval()
-        wvs = torch.tensor(DOFA_WAVELENGTHS_UM, device=device)
-        bb.encode_image = _image_fn(lambda x: trunk(x, wvs)[0], device, torch.float32)
-    else:
-        model.eval()
-        bb.encode_text = _text_fn(
-            model.encode_text, lambda texts: tokenizer(texts, context_length=model.context_length)
-        )
-    return bb
-
-
 FAMILIES = {
     "openclip": (load_openclip, OPENCLIP),
     "georsclip": (load_georsclip, GEORSCLIP),
-    "remoteclip": (load_remoteclip, REMOTECLIP),
     "skyclip": (load_skyclip, SKYCLIP),
-    "dofaclip": (load_dofaclip, DOFACLIP),
 }
 
 

@@ -78,30 +78,38 @@ def farthest_point_sampler(pos: torch.Tensor, npoints: int, start_idx: int | Non
 
     Starts at point 0. The dataset shuffles the points, so point 0 is a random point in training
     and a fixed point for val/test (deterministic validation)."""
+    # Farthest point sampling (FPS): PointBERT first picks `npoints` "centre" points that cover the patch evenly
+    # (each new centre is the point farthest from all centres chosen so far), then builds a local group of
+    # neighbouring points around every centre. OpenShape's original code uses dgl for this; dgl is hard to
+    # install on Windows, so this pure-PyTorch version replaces it.
     B, N, _ = pos.shape
     idx = torch.zeros(B, npoints, dtype=torch.long, device=pos.device)
-    dist = torch.full((B, N), float("inf"), device=pos.device)
+    dist = torch.full((B, N), float("inf"), device=pos.device)  # distance of every point to its nearest chosen centre
     if start_idx is None:
         far = torch.randint(0, N, (B,), device=pos.device)
     else:
         far = torch.full((B,), int(start_idx), dtype=torch.long, device=pos.device)
     bidx = torch.arange(B, device=pos.device)
     for i in range(npoints):
-        idx[:, i] = far
-        c = pos[bidx, far].unsqueeze(1)
-        dist = torch.minimum(dist, ((pos - c) ** 2).sum(-1))
-        far = dist.argmax(-1)
+        idx[:, i] = far                                    # choose the current farthest point as the next centre
+        c = pos[bidx, far].unsqueeze(1)                    # its coordinates (B, 1, C)
+        dist = torch.minimum(dist, ((pos - c) ** 2).sum(-1))  # update nearest-centre distances
+        far = dist.argmax(-1)                              # the point farthest from all centres becomes the next one
     return idx
 
 
 def import_openshape(loader_dir: Path):
+    """Make the OpenShape model code importable (it is a plain Python repo, not a pip package)."""
+    # clone the repo with the model definition + weight loader once; later runs use the local copy
     if not loader_dir.is_dir():
         print(f"cloning the OpenShape loader to {loader_dir}")
         subprocess.run(["git", "clone", "-q", OPENSHAPE_REPO, str(loader_dir)], check=True)
     sys.path.insert(0, str(loader_dir))
     try:
-        import dgl.geometry  # noqa: F401
+        import dgl.geometry  # noqa: F401  (use the real dgl if it happens to be installed)
     except Exception:
+        # otherwise register a fake "dgl" module that only offers farthest_point_sampler, so that
+        # `import dgl` inside the OpenShape code succeeds and uses the PyTorch version above
         dgl = types.ModuleType("dgl")
         geom = types.ModuleType("dgl.geometry")
         geom.farthest_point_sampler = farthest_point_sampler
@@ -116,6 +124,8 @@ def import_openshape(loader_dir: Path):
 def fp32_forward(module: nn.Module) -> None:
     """Run a module in float32 under autocast. The ball query compares squared distances
     (|a|^2 + |b|^2 - 2ab) with radius^2 = 0.04; in float16 that is too coarse."""
+    # wrap the module's forward: switch autocast off inside, and cast all tensor inputs to float32.
+    # (Mixed precision is used for the rest of the network to save memory and time.)
     orig = module.forward
 
     def forward(*args, **kwargs):
@@ -127,18 +137,27 @@ def fp32_forward(module: nn.Module) -> None:
 
 
 def build_model(loader_dir: Path, out_dim: int) -> nn.Module:
+    """Pretrained OpenShape PointBERT (backbone `ppat`) with a new head `proj` for the GeoRSCLIP space.
+
+    The model is: points (B, 6, N) -> ppat (point patch transformer) -> 512-dim feature -> proj -> out_dim.
+    """
     openshape = import_openshape(loader_dir)
+    # newer PyTorch versions load checkpoints with weights_only=True, which rejects the OpenShape file;
+    # allow full unpickling only while loading this one trusted file, then restore the original function
     _load = torch.load
     torch.load = lambda *a, **k: _load(*a, **{**k, "weights_only": False})  # trusted file from OpenShape on HF
     try:
         model = openshape.load_pc_encoder(OPENSHAPE_MODEL)
     finally:
         torch.load = _load
-    head = nn.Sequential(nn.LayerNorm(BACKBONE_DIM), nn.Linear(BACKBONE_DIM, out_dim))  # new head into the GeoRSCLIP space
+    # replace the pretrained head (512 -> 1280, maps into OpenCLIP bigG space) by a new one into the
+    # GeoRSCLIP space (1024). Zero-init: the first prediction is the zero vector, so the freshly created layer
+    # does not send large random gradients into the pretrained backbone at the start of training.
+    head = nn.Sequential(nn.LayerNorm(BACKBONE_DIM), nn.Linear(BACKBONE_DIM, out_dim))
     nn.init.zeros_(head[1].weight)
     nn.init.zeros_(head[1].bias)
     model.proj = head
-    fp32_forward(model.ppat.sa)
+    fp32_forward(model.ppat.sa)  # the grouping step (ball query) needs full float32 precision
     return model.cpu()
 
 
@@ -146,10 +165,12 @@ def build_model(loader_dir: Path, out_dim: int) -> nn.Module:
 # training helpers
 # ---------------------------------------------------------------------------------------------
 def make_scheduler(opt, warmup_steps: int, total_steps: int):
+    """Learning-rate factor per step: linear warmup from ~0 to 1, then cosine decay to 0.
+    Multiplies the base LR of each parameter group (backbone / head)."""
     def f(step):
         if step < warmup_steps:
-            return (step + 1) / warmup_steps
-        p = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+            return (step + 1) / warmup_steps  # warmup: avoids large first steps on the pretrained weights
+        p = (step - warmup_steps) / max(1, total_steps - warmup_steps)  # progress 0..1 after warmup
         return 0.5 * (1 + math.cos(math.pi * min(1.0, p)))
 
     return torch.optim.lr_scheduler.LambdaLR(opt, f)
@@ -161,12 +182,17 @@ def loss_fn(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 
 
 def set_backbone_trainable(model: nn.Module, trainable: bool) -> None:
+    """Freeze / unfreeze the pretrained backbone. Epoch 0 trains only the new head (backbone frozen), so the
+    head first learns a sensible mapping before the backbone is changed."""
     for p in model.ppat.parameters():
         p.requires_grad = trainable
 
 
 @torch.no_grad()
 def evaluate(model, loader, device, amp_dtype) -> dict:
+    """Validation on the whole val split. Besides the training loss it measures matching recall: does the
+    predicted vector of a patch find ITS OWN DOP vector among all val DOP vectors? That is a retrieval
+    test, closer to the real use (text search ranks patches by cosine similarity) than the loss alone."""
     model.eval()
     preds, targets = [], []
     for batch in loader:
@@ -178,13 +204,14 @@ def evaluate(model, loader, device, amp_dtype) -> dict:
     pred, tgt = torch.cat(preds), torch.cat(targets)
     mse = loss_fn(pred, tgt).item()
     pn, tn = F.normalize(pred, dim=1), F.normalize(tgt, dim=1)
-    own = (pn * tn).sum(1)
-    # rank of the own target among all targets, in chunks (n x n similarity)
+    own = (pn * tn).sum(1)  # cosine similarity of each prediction to its own target
+    # rank of the own target among all targets, in chunks (n x n similarity). Rank 0 = own target is the best
+    # match = a "hit" for recall@1; recall@k counts ranks < k.
     ranks = []
     for s in range(0, len(pn), 1024):
-        sim = pn[s : s + 1024] @ tn.T
+        sim = pn[s : s + 1024] @ tn.T                       # cosine similarity to ALL targets
         own_s = own[s : s + 1024].unsqueeze(1)
-        ranks.append((sim > own_s).sum(1))
+        ranks.append((sim > own_s).sum(1))                  # number of targets that beat the own one
     ranks = torch.cat(ranks)
     n = len(pn)
     return {
@@ -201,6 +228,7 @@ def evaluate(model, loader, device, amp_dtype) -> dict:
 
 
 def save(path: Path, obj: dict) -> None:
+    # write to a temporary file, then rename: a crash during saving never leaves a broken checkpoint
     tmp = path.with_suffix(".tmp")
     torch.save(obj, tmp)
     os.replace(tmp, path)
@@ -235,9 +263,12 @@ def main() -> None:
     ap.add_argument("--resume", action="store_true", help="continue from <run>/last.pt")
     args = ap.parse_args()
 
+    # reproducibility: fixed seeds for model init, shuffling and point sampling
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # mixed precision: bf16 where the GPU supports it (no loss scaling needed), else fp16 (needs the GradScaler
+    # below), else full float32. Halves memory and speeds up training; sensitive parts stay in float32.
     if args.amp == "auto":
         amp = "bf16" if device.type == "cuda" and torch.cuda.is_bf16_supported() else ("fp16" if device.type == "cuda" else "off")
     else:
@@ -246,11 +277,13 @@ def main() -> None:
 
     run_name = args.run_name or datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = Path(args.out_dir) / run_name
+    # never overwrite the checkpoints of an earlier run by accident
     if run_dir.exists() and (run_dir / "last.pt").exists() and not args.resume:
         sys.exit(f"{run_dir} already has a checkpoint; use --resume or another --run-name")
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    # data
+    # data: train for learning, val for model selection. The test split is never loaded here (CLAUDE.md rule 3).
+    # Only the val set is deterministic (fixed points per patch); train gets new random points every epoch.
     ds_kw = dict(points_dir=args.points_dir, emb_file=args.emb, n_points=args.n_points, seed=args.seed)
     train_ds = PatchPointDataset("train", rotate=args.rotate, jitter_m=args.jitter_m, limit=args.limit_train, **ds_kw)
     val_ds = PatchPointDataset("val", limit=args.limit_val, **ds_kw)
@@ -264,24 +297,30 @@ def main() -> None:
     }
     print(f"mean-vector reference on val: loss {mean_baseline['val_mse_mean_vector']:.4f}, "
           f"cos {mean_baseline['val_cos_mean_vector']:.3f}, r@1 = chance")
-    pin = device.type == "cuda"
+    pin = device.type == "cuda"  # pinned memory speeds up CPU -> GPU copies of the batches
     val_dl = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=pin)
 
-    # model
+    # model: pretrained backbone + new head; out_dim = 1024 = size of the GeoRSCLIP target vectors
     model = build_model(Path(args.openshape_dir), out_dim=train_ds.targets.shape[1]).to(device)
     head_params = list(model.proj.parameters())
     backbone_params = list(model.ppat.parameters())
+    # two parameter groups with different learning rates: the pretrained backbone is changed carefully
+    # (small LR, 2e-5), the new head, which starts from zero, learns faster (1e-4)
     opt = torch.optim.AdamW(
         [{"params": backbone_params, "lr": args.lr}, {"params": head_params, "lr": args.head_lr}],
         weight_decay=args.weight_decay,
     )
-    steps_per_epoch = len(train_ds) // args.batch_size
+    steps_per_epoch = len(train_ds) // args.batch_size  # drop_last=True below: the last incomplete batch is skipped
     if steps_per_epoch == 0:
         sys.exit("fewer train patches than one batch")
+    # the schedule is stepped once per batch, so warmup and total length are counted in steps
     sched = make_scheduler(opt, int(args.warmup_epochs * steps_per_epoch), args.epochs * steps_per_epoch)
+    # GradScaler is only needed for fp16 (small gradients would underflow); with bf16 or float32 it does nothing
     scaler = torch.amp.GradScaler("cuda", enabled=amp == "fp16")
     n_params = sum(p.numel() for p in model.parameters())
 
+    # metadata stored in best.pt / last.pt and read by embed_lidar.py (CLAUDE.md rule 4): embeddings must be
+    # computed with exactly the input settings and CLIP model the checkpoint was trained with (rule 1)
     meta = {
         "model": "OpenShape PointBERT (PointPatchTransformer) + new linear head",
         "model_version": f"{OPENSHAPE_MODEL} (huggingface.co/OpenShape/{OPENSHAPE_MODEL}), loader openshape-demo-support",
@@ -300,6 +339,7 @@ def main() -> None:
 
     start_epoch, best = 0, {"val_r1": -1.0, "epoch": None}
     if args.resume:
+        # continue an interrupted run: restores weights, optimizer, LR schedule, scaler and the best-so-far record
         ck = torch.load(run_dir / "last.pt", map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
@@ -314,9 +354,12 @@ def main() -> None:
           f"{steps_per_epoch} steps per epoch, run folder {run_dir}")
 
     for epoch in range(start_epoch, args.epochs):
+        # first epoch(s): only the head is trained (backbone frozen), then everything
         frozen = epoch < args.freeze_backbone_epochs
         set_backbone_trainable(model, not frozen)
-        train_ds.set_epoch(epoch)
+        train_ds.set_epoch(epoch)  # draw new random points per patch (a different "view" every epoch)
+        # DataLoader is created per epoch so that the workers see the new epoch number; the generator makes
+        # the shuffling reproducible from (seed, epoch)
         train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers,
                               pin_memory=pin, drop_last=True,
                               generator=torch.Generator().manual_seed(args.seed * 1000 + epoch))
@@ -325,17 +368,19 @@ def main() -> None:
         for step, batch in enumerate(train_dl):
             pts = batch["points"].to(device, non_blocking=True)
             tgt = batch["target"].to(device, non_blocking=True)
+            # one training step: forward pass (mixed precision) -> loss -> backward -> clip -> optimizer step
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 out = model(pts)
-            loss = loss_fn(out, tgt)
+            loss = loss_fn(out, tgt)  # MSE to the GeoRSCLIP vector of the patch's DOP crop
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             if args.grad_clip:
-                scaler.unscale_(opt)
+                scaler.unscale_(opt)  # gradients back to their true scale before clipping
+                # limit the global gradient norm: protects the pretrained weights from rare huge updates
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             scaler.step(opt)
             scaler.update()
-            sched.step()
+            sched.step()  # LR schedule advances per batch
             losses.append(loss.item())
             if step == 0:
                 # first step includes the start of the DataLoader workers (slow on Windows): time it separately
@@ -351,6 +396,7 @@ def main() -> None:
                       f"| {n_seen / el:.1f} patches/s{mem}", flush=True)
         t_train = time.time() - t0
 
+        # validation after every epoch; one JSON line per epoch goes to log.jsonl (used for plots / docs)
         t1 = time.time()
         val = evaluate(model, val_dl, device, amp_dtype)
         rec = {
@@ -370,6 +416,8 @@ def main() -> None:
               f"r@10 {val['val_r10']:.3f} median rank {val['val_median_rank']}/{val['val_n']} "
               f"| {t_train / 60:.1f} + {rec['val_seconds'] / 60:.1f} min", flush=True)
 
+        # model selection: best.pt = epoch with the highest val matching recall@1 (not necessarily the lowest
+        # loss or the last epoch); embed_lidar.py uses best.pt. last.pt is always the latest state, for --resume.
         if val["val_r1"] > best["val_r1"]:
             best = {"val_r1": val["val_r1"], "epoch": epoch}
             save(run_dir / "best.pt", {"model": model.state_dict(), "meta": meta, "epoch": epoch, "val": val})

@@ -62,6 +62,12 @@ ROTATIONS = ("none", "90", "any")
 
 
 class PatchPointDataset(Dataset):
+    """One item = (point cloud of one 50 m patch, GeoRSCLIP vector of the same patch's DOP crop).
+
+    The point arrays are never loaded as a whole: each tile has one big .npy file that is memory-mapped, and
+    __getitem__ reads only the slice (start, count) of its patch. Which patches belong to which split comes from
+    the geographic split in index.parquet (make_split.py)."""
+
     def __init__(
         self,
         split: str,
@@ -86,22 +92,25 @@ class PatchPointDataset(Dataset):
         self.scale_m = scale_m
         self.rgb_value = rgb_value
         self.train = split == "train"
+        # augmentation only in training; val/test must always see the unchanged input (comparable scores)
         self.rotate = rotate if self.train else "none"
         self.jitter_m = jitter_m if self.train else 0.0
         self.seed = seed
         self.epoch = 0
         self._mmaps: dict[str, np.ndarray] = {}  # opened lazily, per DataLoader worker
 
-        # targets + metadata check
+        # targets (teacher vectors) + CLIP consistency check (CLAUDE.md rule 1): refuse to start if the
+        # embedding file was not made with GeoRSCLIP ViT-H/14, so the student can never learn a mixed-up target space
         emb_file = Path(emb_file)
         self.emb_meta = json.loads(emb_file.with_suffix(".meta.json").read_text(encoding="utf-8"))
         for k, v in EXPECTED_CLIP.items():
             if self.emb_meta.get(k) != v:
                 raise ValueError(f"{emb_file.name}: {k} = {self.emb_meta.get(k)!r}, expected {v!r} (CLIP consistency)")
         emb = np.load(emb_file)
-        row_of = {pid: i for i, pid in enumerate(emb["ids"])}
+        row_of = {pid: i for i, pid in enumerate(emb["ids"])}  # patch_id -> row in the embedding matrix
 
-        # patches of this split with enough points and a target
+        # patches of this split with enough points and a target. index.parquet has, for every patch, the tile
+        # file, the start row and the number of points in that file, and the split (train / val / test)
         index = pd.read_parquet(self.points_dir / "index.parquet")
         self.points_meta = json.loads((self.points_dir / "meta.json").read_text(encoding="utf-8"))
         sel = index[index["split"] == split]
@@ -110,7 +119,7 @@ class PatchPointDataset(Dataset):
         n_few = n_split - len(sel)
         sel = sel[sel["patch_id"].isin(row_of)]
         n_no_target = n_split - n_few - len(sel)
-        sel = sel.sort_values("patch_id").reset_index(drop=True)
+        sel = sel.sort_values("patch_id").reset_index(drop=True)  # fixed, reproducible patch order
         if limit:
             sel = sel.head(limit)
 
@@ -131,39 +140,52 @@ class PatchPointDataset(Dataset):
         self.epoch = epoch
 
     def _xyz(self, tile: str) -> np.ndarray:
+        # memory-map the tile file on first use (the OS loads only the pages that are read). Done lazily so every
+        # DataLoader worker process opens its own handles instead of inheriting them from the parent.
         if tile not in self._mmaps:
             self._mmaps[tile] = np.load(self.points_dir / f"{tile}_xyz.npy", mmap_mode="r")
         return self._mmaps[tile]
 
     def _rng(self, i: int) -> np.random.Generator:
+        # random generator seeded from (seed, epoch, patch index): the choices are random but fully reproducible,
+        # independent of the number of workers or the order in which patches are requested
         if self.train:
             return np.random.default_rng([self.seed, self.epoch, i])
         return np.random.default_rng([self.seed, i])  # fixed per patch for val/test
 
     def __getitem__(self, i: int) -> dict:
         rng = self._rng(i)
+        # 1. read the patch's points: rows start .. start+count of the tile file (x, y rel. to patch centre, HAG)
         start, count = int(self.starts[i]), int(self.counts[i])
+        # 2. sample exactly n_points (10,000): a patch has ~23,000 points on average, the model needs a fixed size
         if count >= self.n_points:
             pick = np.sort(rng.choice(count, self.n_points, replace=False))  # sorted = faster mmap read
         else:
+            # rare small patches: use all points and fill up with random repeats
             pick = np.concatenate([np.arange(count), rng.integers(0, count, self.n_points - count)])
         xyz = np.asarray(self._xyz(self.tiles[i])[start + pick], dtype=np.float32)
         xyz = xyz[rng.permutation(self.n_points)]  # random order for the ball query
 
+        # 3. optional augmentation (train only). Coordinates are in metres around the patch centre, so a rotation
+        #    around the vertical axis (z = HAG) only changes x, y. The target is NOT rotated (see module docstring).
         if self.rotate == "90":
-            k = int(rng.integers(4))
+            k = int(rng.integers(4))  # 0..3 quarter turns
             for _ in range(k):
-                xyz[:, [0, 1]] = np.stack([-xyz[:, 1], xyz[:, 0]], axis=1)
+                xyz[:, [0, 1]] = np.stack([-xyz[:, 1], xyz[:, 0]], axis=1)  # (x, y) -> (-y, x) = 90 degrees
             if rng.random() < 0.5:
-                xyz[:, 0] = -xyz[:, 0]
+                xyz[:, 0] = -xyz[:, 0]  # mirror (x -> -x) in half of the cases: 8 orientations in total
         elif self.rotate == "any":
             a = rng.uniform(0, 2 * math.pi)
             c, s = math.cos(a), math.sin(a)
             x, y = xyz[:, 0].copy(), xyz[:, 1].copy()
             xyz[:, 0], xyz[:, 1] = c * x - s * y, s * x + c * y
         if self.jitter_m > 0:
+            # small Gaussian measurement noise in metres, cut at 3 sigma so there are no outliers
             xyz += np.clip(rng.normal(0, self.jitter_m, xyz.shape), -3 * self.jitter_m, 3 * self.jitter_m).astype(np.float32)
 
+        # 4. build the model input. Fixed scale (25 m = half the patch size), NOT a unit-ball normalisation: heights
+        #    and sizes keep their real meaning. OpenShape expects 6 channels (xyz + rgb); we have no colours (DOP
+        #    colours would leak image information into the LiDAR branch), so rgb is a constant grey.
         xyz /= self.scale_m
         rgb = np.full_like(xyz, self.rgb_value)
         points = torch.from_numpy(np.concatenate([xyz, rgb], axis=1).T.copy())  # (6, N)

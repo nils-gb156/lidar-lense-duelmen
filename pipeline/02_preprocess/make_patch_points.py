@@ -50,13 +50,16 @@ LAZ_DIR = ROOT / "data" / "raw" / "laz"
 PATCH_INDEX = ROOT / "data" / "patches" / "patch_index.parquet"
 OUT_DIR = ROOT / "data" / "processed" / "patch_points"
 
-PATCH_SIZE = 50
-TILE_SIZE = 1000
+PATCH_SIZE = 50  # m, must match make_patch_grid.py
+TILE_SIZE = 1000  # m, NRW tile edge
+# 18 = noise, 9 = undocumented, 26 = synthetic ground (GPS time 2011, older fill data, see docs/results.md #7).
+# Applied AFTER the HAG computation; none of them is class 2, so they cannot influence the HAG reference.
 DROP_CLASSES = (18, 9, 26)
-SEED = 0
+SEED = 0  # base seed of the per-tile point shuffle (reproducible)
 
 
 def tile_paths(tile_id: str) -> dict[str, Path]:
+    """All output files of one tile. The per-tile parquet index doubles as the 'tile is done' marker."""
     return {
         "xyz": OUT_DIR / f"{tile_id}_xyz.npy",
         "intensity": OUT_DIR / f"{tile_id}_intensity.npy",
@@ -66,48 +69,70 @@ def tile_paths(tile_id: str) -> dict[str, Path]:
 
 
 def process_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int, patch_ids: list[str]) -> dict:
+    """Process one LAZ tile: HAG, filter, group by patch, write arrays and the tile index.
+
+    Runs in a worker process. Returns a small stats dict for the progress log.
+    patch_ids = patches of this tile that lie inside the boundary (from patch_index.parquet).
+    """
     import pdal  # imported in the worker process
 
     t0 = time.time()
+    # 1. read the complete tile and add the dimension HeightAboveGround.
+    #    hag_nn takes class 2 (ground) as reference surface and uses only points of this tile.
     pipe = pdal.Pipeline(
         json.dumps([{"type": "readers.las", "filename": laz_path}, {"type": "filters.hag_nn"}])
     )
     pipe.execute()
-    a = pipe.arrays[0]
+    a = pipe.arrays[0]  # numpy structured array with all LAS dimensions + HeightAboveGround
     n_read = len(a)
 
+    # 2. drop noise / old fill data (boolean mask over all points)
     cls = a["Classification"].astype(np.uint8)
     a = a[~np.isin(cls, DROP_CLASSES)]
 
+    # 3. patch cell of every point: col/row = index of the 50 m cell counted from the tile's lower-left
+    #    corner, cell = row * 20 + col (flat number 0..399). clip() puts points exactly on the upper
+    #    tile edge (x = x0 + 1000) into the last cell instead of cell 20.
     x0, y0 = easting_km * 1000, northing_km * 1000
-    npatch = TILE_SIZE // PATCH_SIZE
+    npatch = TILE_SIZE // PATCH_SIZE  # 20 patches per tile edge
     col = np.clip(np.floor((a["X"] - x0) / PATCH_SIZE).astype(np.int64), 0, npatch - 1)
     row = np.clip(np.floor((a["Y"] - y0) / PATCH_SIZE).astype(np.int64), 0, npatch - 1)
     cell = row * npatch + col
 
     # cells of the patches inside the boundary (patch_id = <tile>_<col>_<row>)
+    # wanted = lookup table over the 400 cells; cell_of = cell number -> patch_id.
+    # The tile id itself contains '_', so only the last two parts of the id are col and row.
     wanted = np.zeros(npatch * npatch, dtype=bool)
     cell_of = {}
     for pid in patch_ids:
         c, r = (int(v) for v in pid.rsplit("_", 2)[1:])
         wanted[r * npatch + c] = True
         cell_of[r * npatch + c] = pid
-    keep = wanted[cell]
+    keep = wanted[cell]  # True for points whose patch lies inside the Duelmen boundary
     a, cell, col, row = a[keep], cell[keep], col[keep], row[keep]
 
     # group by patch, random order inside each patch
+    # lexsort sorts by the LAST key first: primary = cell, secondary = random number.
+    # Result: one contiguous block per patch, points shuffled inside the block.
+    # The RNG is seeded per tile, so a re-run produces identical files.
     rng = np.random.default_rng([SEED, easting_km, northing_km])
     order = np.lexsort((rng.random(len(a)), cell))
     a, cell, col, row = a[order], cell[order], col[order], row[order]
 
+    # 4. coordinates relative to the patch centre. The subtraction is done in float64 BEFORE the cast
+    #    to float16, so the large UTM values (~400,000 / 5,700,000) do not cost any precision.
+    #    z is the height above ground, not the absolute height.
     cx = x0 + (col + 0.5) * PATCH_SIZE
     cy = y0 + (row + 0.5) * PATCH_SIZE
     hag = a["HeightAboveGround"]
     xyz = np.stack([a["X"] - cx, a["Y"] - cy, hag], axis=1).astype(np.float16)
 
+    # per-patch index: because the data is sorted by cell, the rows of a patch are [start, start + count).
+    # reduceat computes min / max / sum per block without a Python loop.
     cells, start, count = np.unique(cell, return_index=True, return_counts=True)
     hag_min = np.minimum.reduceat(hag, start) if len(start) else np.array([])
     hag_max = np.maximum.reduceat(hag, start) if len(start) else np.array([])
+    # quality check: number of points clearly below the interpolated ground (e.g. under bridges, in water)
     neg = np.add.reduceat((hag < -0.5).astype(np.int64), start) if len(start) else np.array([])
     idx = pd.DataFrame(
         {
@@ -127,6 +152,7 @@ def process_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
             ignore_index=True,
         )
 
+    # 5. write. Row i of the three .npy files is the same point (same order as xyz).
     p = tile_paths(tile_id)
     p["index"].parent.mkdir(parents=True, exist_ok=True)
     np.save(p["xyz"], xyz)
@@ -157,8 +183,11 @@ def main() -> None:
         tiles = tiles[tiles["tile_id"].isin(args.tiles)]
     if args.limit:
         tiles = tiles.head(args.limit)
+    # tile_id -> list of its patch ids inside the boundary
     by_tile = patches.groupby("tile")["patch_id"].apply(list).to_dict()
 
+    # build the job list: skip tiles without patches, tiles that are done (marker = per-tile parquet)
+    # and tiles whose LAZ file is missing
     todo = []
     for t in tiles.itertuples(index=False):
         if t.tile_id not in by_tile:
@@ -175,15 +204,17 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     if todo:
+        # tiles are independent -> one process per tile (RAM is the limit, hence few workers)
         with ProcessPoolExecutor(max_workers=args.workers) as ex:
             futs = {ex.submit(process_tile, *a): a[0] for a in todo}
             for i, f in enumerate(as_completed(futs), 1):
                 try:
                     r = f.result()
                 except Exception as e:
+                    # a failing tile does not stop the others; it has no parquet marker and is retried on the next run
                     print(f"[{i}/{len(todo)}] {futs[f]}: ERROR {e!r}", flush=True)
                     continue
-                el = time.time() - t_start
+                el = time.time() - t_start  # elapsed time -> linear ETA below
                 print(
                     f"[{i}/{len(todo)}] {r['tile']}: {r['n_kept']:,} of {r['n_read']:,} points, "
                     f"{r['n_patches']} patches ({r['n_empty']} empty), {r['seconds']} s "
@@ -191,7 +222,8 @@ def main() -> None:
                     flush=True,
                 )
 
-    # global index over all finished tiles
+    # global index over all finished tiles (also those of earlier runs, so incremental runs work).
+    # The split column comes from the patch index; dataset.py selects train / val / test with it.
     parts = sorted((OUT_DIR / "tiles").glob("*.parquet"))
     if not parts:
         sys.exit("no tiles processed")
@@ -199,6 +231,7 @@ def main() -> None:
     index = index.merge(patches[["patch_id", "split"]], on="patch_id", how="left")
     index.to_parquet(OUT_DIR / "index.parquet", index=False)
 
+    # metadata of the data set (CLAUDE.md rule 4); overwritten on every run, so "created" is the last run
     meta = {
         "created": date.today().isoformat(),
         "script": "pipeline/02_preprocess/make_patch_points.py",
@@ -215,6 +248,7 @@ def main() -> None:
     }
     (OUT_DIR / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
+    # summary over the non-empty patches (a quick check against docs/results.md #7)
     done = index[index["count"] > 0]
     print(f"\nindex: {len(index):,} patches in {len(parts)} tiles ({(index['count'] == 0).sum()} empty) -> {OUT_DIR / 'index.parquet'}")
     print(f"points per patch: median {done['count'].median():,.0f}, min {done['count'].min():,}, < 10,000: {(done['count'] < 10_000).sum()}")

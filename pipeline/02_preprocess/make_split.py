@@ -34,29 +34,39 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[2]
 PATCH_INDEX = ROOT / "data" / "patches" / "patch_index.parquet"
 BLOCKS_CSV = ROOT / "data" / "patches" / "split_blocks.csv"
+# order matters: it is the order of the --shares arguments (TRAIN VAL TEST)
 SPLITS = ("train", "val", "test")
 
 
 def tile_xy(tile: pd.Series) -> tuple[pd.Series, pd.Series]:
-    """'32_377_5741' -> (377, 5741)."""
+    """'32_377_5741' -> (377, 5741)  (easting_km, northing_km of the tile's lower-left corner)."""
     parts = tile.str.split("_", expand=True)
     return parts[1].astype(int), parts[2].astype(int)
 
 
 def assign_blocks(counts: pd.Series, shares: list[float], seed: int) -> dict:
-    """Greedy: each shuffled block goes to the split that is furthest below its target."""
+    """Greedy: each shuffled block goes to the split that is furthest below its target.
+
+    counts: patches per block (index = block id). Blocks differ in size (blocks at the
+    boundary are only partly inside Duelmen), so the shares are matched on patch counts,
+    not on block counts, and are only approximately reached.
+    Returns {block id: split name}.
+    """
     rng = np.random.default_rng(seed)
     order = counts.index.to_numpy()
-    rng.shuffle(order)
+    rng.shuffle(order)  # random block order, reproducible through the seed
     total = counts.sum()
+    # target number of patches per split
     target = {s: share * total for s, share in zip(SPLITS, shares)}
-    filled = {s: 0 for s in SPLITS}
+    filled = {s: 0 for s in SPLITS}  # patches assigned so far
     out = {}
     # the smaller splits (val, test) first get one block each, so none stays empty
     for s, block in zip(("test", "val"), order[:2]):
         out[block] = s
         filled[s] += counts[block]
     for block in order[2:]:
+        # relative deficit (target - filled) / target: the split that is proportionally
+        # emptiest gets the next block, so val/test are not starved by the big train share
         s = max(SPLITS, key=lambda k: (target[k] - filled[k]) / target[k])
         out[block] = s
         filled[s] += counts[block]
@@ -77,11 +87,13 @@ def main() -> None:
         sys.exit(f"{PATCH_INDEX} not found, run make_patch_grid.py first")
 
     patches = gpd.read_parquet(PATCH_INDEX)
+    # keep an existing split: a changed split would silently invalidate all earlier results
     if "split" in patches.columns and patches["split"].notna().all() and not args.force:
         print(f"split exists, keeping it (use --force to rebuild):")
         print(patches["split"].value_counts().reindex(SPLITS).to_string())
         return
 
+    # block id = integer division of the tile coordinates, e.g. 2 km blocks: tile 377/5741 -> block 188_2870
     tx, ty = tile_xy(patches["tile"])
     patches["block"] = (tx // args.block).astype(str) + "_" + (ty // args.block).astype(str)
     counts = patches.groupby("block").size()
@@ -91,10 +103,11 @@ def main() -> None:
     mapping = assign_blocks(counts, args.shares, args.seed)
     patches["split"] = patches["block"].map(mapping)
 
+    # block table for documentation / plotting the split on a map
     BLOCKS_CSV.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame({"block": counts.index, "n_patches": counts.values,
                   "split": [mapping[b] for b in counts.index]}).to_csv(BLOCKS_CSV, index=False)
-    patches = patches.drop(columns="block")
+    patches = patches.drop(columns="block")  # helper column, not part of the index
     patches.to_parquet(PATCH_INDEX)
 
     n = patches["split"].value_counts().reindex(SPLITS)

@@ -51,11 +51,14 @@ TILE_CACHE = OUT_DIR / "tiles"
 FIG_DIR = ROOT / "docs" / "figures"
 
 TILE_SIZE_M = 1000
+# GPS time -> Unix time: GPS epoch (1980-01-06) in Unix seconds, minus the leap seconds GPS has
+# not applied since then (18 s since 2017), plus 1e9 because "adjusted standard GPS time" stores t - 1e9
 GPS_EPOCH_UNIX = 315964800  # 1980-01-06T00:00:00Z
 LEAP_SECONDS = 18
 ADJUSTED_GPS_OFFSET = 1_000_000_000
 
 # Nutzerinformationen 3D-Messdaten NRW (Stand 02/2020)
+# (classes 9 and 14 also occur in the data but are not documented, so they are missing here)
 CLASS_NAMES = {
     0: "never classified",
     1: "unclassified",
@@ -73,10 +76,17 @@ SYNTH_GROUND = 26
 
 
 def gps_to_unix(t: np.ndarray) -> np.ndarray:
+    """Adjusted standard GPS time [s] -> Unix time [s] (UTC)."""
     return t + ADJUSTED_GPS_OFFSET + GPS_EPOCH_UNIX - LEAP_SECONDS
 
 
 def analyse_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int, patch_size: int) -> dict:
+    """Read one tile completely and return all statistics as a JSON-serialisable dict.
+
+    Contains tile-level metadata (format, CRS, density, classes, returns, flight dates) and,
+    for each cell of the patch grid (also those outside the boundary), point counts and heights.
+    Runs in a worker process.
+    """
     las = laspy.read(laz_path)
     h = las.header
     x0, y0 = easting_km * 1000, northing_km * 1000
@@ -95,6 +105,8 @@ def analyse_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
     if epsg_h is None and crs is not None:
         epsg_h = crs.to_epsg()
 
+    # plain numpy arrays of the dimensions used below
+    # (rn = return number of this point, nr = number of returns of its pulse; rn == 1 -> first return)
     cls = np.asarray(las.classification, dtype=np.int64)
     rn = np.asarray(las.return_number, dtype=np.int64)
     nr = np.asarray(las.number_of_returns, dtype=np.int64)
@@ -103,15 +115,18 @@ def analyse_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
     z = np.asarray(las.z)
     n = len(cls)
 
+    # histograms as {value: count}; np.unique returns sorted values and counts
     class_counts = {int(k): int(v) for k, v in zip(*np.unique(cls, return_counts=True))}
     rn_counts = {int(k): int(v) for k, v in zip(*np.unique(rn, return_counts=True))}
     nr_counts = {int(k): int(v) for k, v in zip(*np.unique(nr, return_counts=True))}
 
+    # acquisition dates from GPS time (point format 1 has a gps_time dimension)
     gps = {}
     if "gps_time" in las.point_format.dimension_names:
         t = np.asarray(las.gps_time)
 
         def day_counts(tt: np.ndarray) -> dict:
+            """Points per calendar day (UTC): {'2024-03-09': n, ...}."""
             days = np.floor(gps_to_unix(tt) / 86400).astype(np.int64)
             d, c = np.unique(days, return_counts=True)
             return {
@@ -122,6 +137,7 @@ def analyse_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
         # synthetic ground (26) carries GPS times of older data, so it is kept apart
         synth = cls == SYNTH_GROUND
         gps = {
+            # global encoding bit 0 = 1 -> adjusted standard GPS time (the assumption of gps_to_unix)
             "global_encoding_adjusted": bool(int(h.global_encoding.gps_time_type) == 1),
             "gps_min": float(t[~synth].min()) if (~synth).any() else None,
             "gps_max": float(t[~synth].max()) if (~synth).any() else None,
@@ -135,25 +151,30 @@ def analyse_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
     occupied_1m = int(np.unique(cy * TILE_SIZE_M + cx).size)
 
     # patch statistics on the 50 m grid (col, row from the lower-left tile corner)
+    # pidx = flat cell number (row * 20 + col) of every point; same logic as in make_patch_points.py
     npatch = TILE_SIZE_M // patch_size
     pc = np.clip(np.floor((x - x0) / patch_size).astype(np.int64), 0, npatch - 1)
     pr = np.clip(np.floor((y - y0) / patch_size).astype(np.int64), 0, npatch - 1)
     pidx = pr * npatch + pc
-    m = npatch * npatch
+    m = npatch * npatch  # number of cells (400 for 50 m)
     valid = cls != NOISE
     ground = cls == GROUND
+    # bincount = points per cell; a boolean mask on pidx counts only the selected points
     n_all = np.bincount(pidx, minlength=m)
     n_valid = np.bincount(pidx[valid], minlength=m)
     n_ground = np.bincount(pidx[ground], minlength=m)
     n_c20 = np.bincount(pidx[cls == NOT_GROUND], minlength=m)
     n_first = np.bincount(pidx[valid & (rn == 1)], minlength=m)
+    # mean ground height per cell = sum of ground z / number of ground points (NaN without ground)
     zg_sum = np.bincount(pidx[ground], weights=z[ground], minlength=m)
     with np.errstate(invalid="ignore", divide="ignore"):
         zg_mean = np.where(n_ground > 0, zg_sum / n_ground, np.nan)
+    # max z per cell (without noise); -inf = start value, cells without points become NaN again
     z_max = np.full(m, -np.inf)
     np.maximum.at(z_max, pidx[valid], z[valid])
     z_max[~np.isfinite(z_max)] = np.nan
 
+    # cell number -> (row, col); same patch_id format as make_patch_grid.py
     rows, cols = np.divmod(np.arange(m), npatch)
     patches = {
         "patch_id": [f"{tile_id}_{c:02d}_{r:02d}" for c, r in zip(cols, rows)],
@@ -166,7 +187,7 @@ def analyse_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
         "z_max": [None if np.isnan(v) else round(float(v), 2) for v in z_max],
     }
 
-    zv = z[valid]
+    zv = z[valid]  # heights without noise (for z range and percentiles)
     return {
         "tile_id": tile_id,
         "file": Path(laz_path).name,
@@ -180,7 +201,7 @@ def analyse_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
         "scale": [float(s) for s in h.scales],
         "bounds": [float(h.mins[0]), float(h.mins[1]), float(h.maxs[0]), float(h.maxs[1])],
         "n_points": int(n),
-        "n_points_header": int(h.point_count),
+        "n_points_header": int(h.point_count),  # for comparison: header count vs. points actually read
         "occupied_1m_cells": occupied_1m,
         "z_min": float(zv.min()) if zv.size else None,
         "z_max": float(zv.max()) if zv.size else None,
@@ -195,6 +216,10 @@ def analyse_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
 
 
 def run_tiles(tiles: pd.DataFrame, workers: int, patch_size: int, force: bool) -> None:
+    """Analyse all tiles without a cache file in parallel and write one JSON per tile.
+
+    The JSON cache makes the script restartable: only new tiles cost time.
+    """
     TILE_CACHE.mkdir(parents=True, exist_ok=True)
     todo = []
     for t in tiles.itertuples(index=False):
@@ -223,6 +248,7 @@ def run_tiles(tiles: pd.DataFrame, workers: int, patch_size: int, force: bool) -
 
 
 def load_results(tiles: pd.DataFrame) -> list[dict]:
+    """Read the cached JSON results of all selected tiles (tiles without a cache are skipped)."""
     out = []
     for tid in tiles["tile_id"]:
         p = TILE_CACHE / f"{tid}.json"
@@ -232,14 +258,17 @@ def load_results(tiles: pd.DataFrame) -> list[dict]:
 
 
 def build_tables(results: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Turn the per-tile dicts into two tables: one row per tile, one row per patch cell."""
     rows, patch_frames = [], []
     for r in results:
+        # JSON stores dict keys as strings -> back to int
         cc = {int(k): v for k, v in r["class_counts"].items()}
         rn = {int(k): v for k, v in r["return_number_counts"].items()}
         nr = {int(k): v for k, v in r["number_of_returns_counts"].items()}
         n = r["n_points"]
         dates = r["gps"].get("dates", {})
         main_date = max(dates, key=dates.get) if dates else None
+        # covered area = occupied 1 m cells (1 cell = 1 m², so / 1e6 gives km²)
         area_km2 = r["occupied_1m_cells"] / 1e6
         row = {
             "tile_id": r["tile_id"],
@@ -251,8 +280,9 @@ def build_tables(results: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame]:
             "creation_date": r["creation_date"],
             "n_points": n,
             "covered_km2": area_km2,
-            "density_all": n / (area_km2 * 1e6) if area_km2 else np.nan,
-            "density_first": rn.get(1, 0) / (area_km2 * 1e6) if area_km2 else np.nan,
+            "density_all": n / (area_km2 * 1e6) if area_km2 else np.nan,  # points per m²
+            "density_first": rn.get(1, 0) / (area_km2 * 1e6) if area_km2 else np.nan,  # first returns = pulses per m²
+            # share of points that belong to pulses with more than one return (vegetation, edges)
             "share_multi_return": sum(v for k, v in nr.items() if k > 1) / n if n else np.nan,
             "z_min": r["z_min"],
             "z_max": r["z_max"],
@@ -262,6 +292,7 @@ def build_tables(results: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame]:
             "flight_dates": ";".join(sorted(dates)),
             "n_flight_dates": len(dates),
         }
+        # one column per class: documented classes plus any undocumented ones found in the data
         for k in sorted(set(CLASS_NAMES) | set(cc)):
             row[f"class_{k}"] = cc.get(k, 0)
         rows.append(row)
@@ -270,20 +301,24 @@ def build_tables(results: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame]:
         patch_frames.append(pf)
     tile_df = pd.DataFrame(rows)
     patch_df = pd.concat(patch_frames, ignore_index=True)
+    # height range = highest point minus mean ground height: how tall the tallest object in the patch is
     patch_df["height_range"] = patch_df["z_max"] - patch_df["z_ground_mean"]
     return tile_df, patch_df
 
 
 def q(s: pd.Series, p: float) -> float:
+    """p-th percentile of a series, ignoring NaN."""
     return float(np.nanpercentile(s.astype(float), p))
 
 
 def write_summary(tile_df: pd.DataFrame, patch_df: pd.DataFrame, results: list[dict], patch_size: int) -> str:
+    """Write summary.md (the numbers quoted in docs/results.md #7) and return its text."""
     n_tiles = len(tile_df)
     total = int(tile_df["n_points"].sum())
     class_cols = [c for c in tile_df.columns if c.startswith("class_")]
     class_tot = tile_df[class_cols].sum()
 
+    # flight dates summed over all tiles; class 26 is kept apart because its GPS times are from 2011
     dates_tot: dict[str, int] = {}
     synth_tot: dict[str, int] = {}
     for r in results:
@@ -293,8 +328,10 @@ def write_summary(tile_df: pd.DataFrame, patch_df: pd.DataFrame, results: list[d
             synth_tot[d] = synth_tot.get(d, 0) + c
 
     def uniq(col: str) -> list:
+        """Distinct values of a tile column (to show at a glance that all tiles share one format / CRS)."""
         return sorted({(int(v) if isinstance(v, (int, np.integer, float)) and not pd.isna(v) else v) for v in tile_df[col].dropna()})
 
+    # patch statistics only for patches inside the Duelmen boundary (= the patches that are really used)
     inside = patch_df[patch_df["in_boundary"]]
     nv = inside["n_valid"]
     lines = []
@@ -353,6 +390,7 @@ def write_summary(tile_df: pd.DataFrame, patch_df: pd.DataFrame, results: list[d
         f"- min {int(nv.min()):,}, p1 {q(nv, 1):,.0f}, p5 {q(nv, 5):,.0f}, median {q(nv, 50):,.0f}, "
         f"p95 {q(nv, 95):,.0f}, max {int(nv.max()):,}"
     )
+    # how many patches would be too sparse for a given sample size of the encoder
     for thr in (1024, 2048, 4096, 8192, 16384):
         lines.append(f"- patches with fewer than {thr:,} points: {(nv < thr).sum():,} ({(nv < thr).mean():.2%})")
     lines.append(f"- patches without any ground point: {(inside['n_ground'] == 0).sum():,}")
@@ -369,7 +407,8 @@ def write_summary(tile_df: pd.DataFrame, patch_df: pd.DataFrame, results: list[d
 
 
 def plot_overview(tile_df: pd.DataFrame, patch_df: pd.DataFrame, tiles: pd.DataFrame) -> None:
-    import matplotlib
+    """Three overview figures in docs/figures: points per patch, tile map (density, flight date), height range."""
+    import matplotlib  # imported here so the analysis also runs without matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -379,7 +418,7 @@ def plot_overview(tile_df: pd.DataFrame, patch_df: pd.DataFrame, tiles: pd.DataF
 
     # points per patch histogram
     fig, ax = plt.subplots(figsize=(7, 4))
-    v = inside["n_valid"].clip(upper=np.nanpercentile(inside["n_valid"], 99.5))
+    v = inside["n_valid"].clip(upper=np.nanpercentile(inside["n_valid"], 99.5))  # clip outliers so the histogram stays readable
     ax.hist(v, bins=80, color="#4477aa")
     for thr, ls in ((4096, "--"), (8192, ":")):
         ax.axvline(thr, color="k", ls=ls, lw=1, label=f"{thr} points")
@@ -391,7 +430,7 @@ def plot_overview(tile_df: pd.DataFrame, patch_df: pd.DataFrame, tiles: pd.DataF
     fig.savefig(FIG_DIR / "laz_points_per_patch.png", dpi=150)
     plt.close(fig)
 
-    # density + flight date maps per tile
+    # density + flight date maps per tile (one square marker at the tile centre, easting/northing in km)
     t = tiles.merge(tile_df, on="tile_id")
     fig, axes = plt.subplots(1, 2, figsize=(12, 5.5))
     sc = axes[0].scatter(t["easting_km"] + 0.5, t["northing_km"] + 0.5, c=t["density_first"], marker="s", s=70, cmap="viridis")
@@ -428,6 +467,8 @@ CLASS_COLORS = {1: "#bbbbbb", 2: "#a6761d", 17: "#e7298a", 18: "#ff0000", 20: "#
 
 
 def plot_tile(tile_id: str, tiles: pd.DataFrame, patch_id: str | None, patch_size: int, n_sample: int) -> None:
+    """Visual check of one tile (top view: highest point and its class per 1 m cell) and optionally
+    of one patch (3D scatter + side view of a random sample of n_sample points)."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -447,7 +488,9 @@ def plot_tile(tile_id: str, tiles: pd.DataFrame, patch_id: str | None, patch_siz
     # 1 m rasters: max height and class of the highest point
     cx = np.clip(np.floor(x - x0).astype(int), 0, 999)
     cy = np.clip(np.floor(y - y0).astype(int), 0, 999)
-    idx = cy * 1000 + cx
+    idx = cy * 1000 + cx  # flat 1 m cell number (1000 x 1000 per tile)
+    # trick: sort the points by height; with repeated indices numpy assignment keeps the LAST write,
+    # i.e. the highest point of each cell
     order = np.argsort(z, kind="stable")
     order = order[valid[order]]
     zmax = np.full(10**6, np.nan)
@@ -457,6 +500,7 @@ def plot_tile(tile_id: str, tiles: pd.DataFrame, patch_id: str | None, patch_siz
     zmax = zmax.reshape(1000, 1000)
     cmax = cmax.reshape(1000, 1000)
 
+    # map the class codes that occur to consecutive colour indices 0..k-1 (for the discrete colour map)
     present = sorted(int(c) for c in np.unique(cmax) if c != 0)
     lut = {c: i for i, c in enumerate(present)}
     cimg = np.full(cmax.shape, np.nan)
@@ -486,13 +530,15 @@ def plot_tile(tile_id: str, tiles: pd.DataFrame, patch_id: str | None, patch_siz
     print(f"saved {FIG_DIR / f'laz_tile_{tile_id}.png'}")
 
     if patch_id:
+        # patch corner from the id (last two parts = col, row), then a boolean mask of its points
         c, r = (int(s) for s in patch_id.split("_")[-2:])
         px0, py0 = x0 + c * patch_size, y0 + r * patch_size
         m = valid & (x >= px0) & (x < px0 + patch_size) & (y >= py0) & (y < py0 + patch_size)
         sel = np.flatnonzero(m)
         rng = np.random.default_rng(0)
-        if sel.size > n_sample:
+        if sel.size > n_sample:  # plot only a random sample, a full patch has ~23,000 points
             sel = rng.choice(sel, n_sample, replace=False)
+        # simple height reference for the plot: median ground height (here no hag_nn, only a visual check)
         gz = z[m & (cls == GROUND)]
         zref = np.median(gz) if gz.size else z[m].min()
         fig = plt.figure(figsize=(12, 5))
@@ -528,6 +574,7 @@ def main() -> None:
     args = ap.parse_args()
 
     tiles = pd.read_csv(TILES_CSV)
+    # plot mode: draw one tile / patch and exit, no analysis
     if args.plot_tile:
         plot_tile(args.plot_tile, tiles, args.plot_patch, args.patch_size, args.sample)
         return
@@ -542,6 +589,7 @@ def main() -> None:
         sys.exit("no tile results")
     tile_df, patch_df = build_tables(results)
 
+    # mark the grid cells that belong to the patch index (= inside the boundary); the summary uses only those
     if PATCH_INDEX.exists():
         ids = set(pd.read_parquet(PATCH_INDEX, columns=["patch_id"])["patch_id"])
         patch_df["in_boundary"] = patch_df["patch_id"].isin(ids)

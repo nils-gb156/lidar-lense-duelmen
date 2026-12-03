@@ -30,8 +30,8 @@ pipeline/          Python pipeline (numbered steps)
   01_download/     tile list (make_tile_list.py), download (download_tiles.py), tiles_duelmen.csv
   02_preprocess/   patch grid (make_patch_grid.py), DOP crops (extract_dop_patches.py), geographic split (make_split.py), LAZ analysis (analyse_laz.py), HAG + point arrays (make_patch_points.py)
   03_finetune/     encoder training: PyTorch dataset (dataset.py), fine-tuning (train.py); runs in data/models/<run>/
-  04_embed/        CLIP DOP embeddings per backbone, backbone comparison, DOP search
-  05_evaluate/     evaluation of the LiDAR model – not started
+  04_embed/        CLIP DOP embeddings per backbone, backbone comparison, DOP search, LiDAR embeddings (embed_lidar.py)
+  05_evaluate/     text search DOP vs. LiDAR vs. combined, scoring sheet and precision@10 (compare_search.py)
 backend/           FastAPI search API – not started
 webapp/            Open Pioneer Trails app (React, OpenLayers) – not started
 data/              all data (NOT in git)
@@ -45,10 +45,11 @@ docs/              plan, results, literature notes, figures
 | `data/raw/dop/` | DOP10 RGBI (JPEG2000), flight year 2024 (`*_2024.jp2`, from the historical DOP archive); old `*_2026.jp2` files may still be there but are not used |
 | `data/raw/boundary/` | `duelmen_boundary.gpkg` (OSM, EPSG:25832) |
 | `data/patches/` | `patch_index.parquet` (patch_id, tile, n_points, dop_file, dop_year, geometry), `images/` (DOP crops), `thumbs/` |
-| `data/embeddings/` | `dop_image_embeddings_<backbone>.npz` + `.meta.json` (DOP 2024: GeoRSCLIP, OpenCLIP ViT-H/14, SkyCLIP), `text_cache/`, `compare/`; `2026/` = old embeddings on DOP 2026 |
+| `data/embeddings/` | `dop_image_embeddings_<backbone>.npz` + `.meta.json` (DOP 2024: GeoRSCLIP, OpenCLIP ViT-H/14, SkyCLIP), `text_cache/`, `compare/`; `lidar_embeddings_<run>_<split>.npz` + `.meta.json` (fine-tuned encoder, from `embed_lidar.py`); `2026/` = old embeddings on DOP 2026 |
 | `data/processed/patch_points/` | point arrays per tile (`<tile>_xyz.npy` float16 x, y rel. to patch centre + HAG; `_intensity.npy`, `_class.npy`), `index.parquet` (patch_id, start, count, HAG range, split), `meta.json`; from `make_patch_points.py` |
 | `data/models/` | one folder per training run (`train.py`): `config.json`, `log.jsonl`, `best.pt` (weights + metadata, best val recall@1), `last.pt` (for `--resume`) |
 | `data/analysis/laz/` | LAZ analysis (#7): `tiles/*.json` cache, `tile_stats.csv`, `patch_stats.parquet`, `summary.md` |
+| `data/evaluation/` | per run and split (`<run>_<split>/`): contact sheets per query (DOP / LiDAR / DOP + LiDAR), `scoring.csv` (manual 1/0 ratings), `precision_at_10.csv`, `metrics.json` (matching recall), `blind_key.json` (with `--blind`) |
 
 Verified facts about the source data:
 - Tiles: 1 km × 1 km, EPSG:25832 (UTM 32N), 229 tiles intersect the Dülmen boundary (184.7 km²), 73,898 patches of 50 m.

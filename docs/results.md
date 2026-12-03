@@ -2,6 +2,18 @@
 
 Newest results at the top of each section. All results so far are for the **teacher side** (CLIP on DOP); no point cloud encoder has been trained yet.
 
+## 2026-11-28 – Text search on the val area: DOP vs. LiDAR vs. combined (`dl_v1`, first look)
+`pipeline/04_embed/embed_lidar.py` (8,284 val patches, `dl_v1/best.pt`, MX550, 9 min) → `pipeline/05_evaluate/compare_search.py` (25 queries of `compare_backbones.py`, GeoRSCLIP text encoder, top 10 per variant). Pictures and `scoring.csv` in `data/evaluation/dl_v1_val/`. Precision@10 by manual count still open; the notes below are a first visual impression of 7 queries, not a measurement.
+
+- Matching recall LiDAR → own DOP on val: r@1 0.0076, r@10 0.059, median rank 869 (training log for the same epoch: 0.0087 / 0.059 / 868; small difference probably from bf16 on another GPU, not checked).
+- **forest, lake:** all three variants return almost only correct patches. LiDAR finds water although it cannot see it: water patches have few or no points (class 9 dropped), and the encoder has learned that.
+- **solar park:** the val area seems to contain no ground-mounted solar park; all variants return halls with PV on the roof. LiDAR ranks the PV halls even higher than DOP (5 of the first 5), although the panels are hardly visible in a point cloud (roof geometry?).
+- **wind turbine:** DOP finds turbines (shadow and tower visible) in most of the top 10; LiDAR in about half and puts PV halls at ranks 7–9; combined is close to DOP.
+- **industrial building, parking lot:** LiDAR returns more large halls and paved yards than DOP; DOP has several misses (meadow, forest) for "parking lot".
+- **church:** all variants return pitched red-roof houses; unclear whether the val area contains a church at all.
+- Queries whose object does not occur in the val area cannot be scored fairly; check this before computing precision@10.
+- **Why the DOP row looks worse than in the backbone comparison (2026-11-29):** `data/embeddings/compare/` searched all 73,898 Dülmen patches, the evaluation only the 8,284 val patches (≈ 10 % of the area). Checked for 5 queries: the evaluation's DOP top 10 is exactly the full GeoRSCLIP ranking restricted to val (no bug), but almost none of the full top 10 lies in val. Rank of the best val patch in the full ranking: solar park 52, wind turbine 10, church 20, forest 50, parking lot 390. The full-Dülmen top 10 of solar park is 5 test + 5 train, of forest 10 train. So the val search shows what GeoRSCLIP ranks around 50–400 in all of Dülmen. The comparison of the three variants stays fair (same patches), but absolute precision@10 on val is low for rare objects; the meaningful numbers come from the test split.
+
 ## 2026-11-28 – First full training run `dl_v1` (#22)
 `pipeline/03_finetune/train.py --run-name dl_v1 --epochs 15 --batch-size 16 --workers 8`; RTX 3060 Ti (8 GB), torch 2.15.0+cu132, bf16, no augmentation, head lr 1e-4, backbone lr 2e-5, epoch 0 head only, cosine schedule. 50,020 train / 8,284 val patches. Duration about 4.5 h (epoch 0: 11 min, full epochs 15 min + 2 min validation, about 55 patches/s; peak GPU memory about 4.5 GB). Folder `data/models/dl_v1/` (`best.pt` = epoch 9).
 

@@ -41,5 +41,3 @@ dependencies:
       - torch.redstone==0.0.6
       - einops
       - huggingface_hub
-      # training curves (pipeline/03_finetune/probe_head.py, view with: tensorboard --logdir data/models)
-      - tensorboard

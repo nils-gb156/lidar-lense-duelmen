@@ -23,6 +23,10 @@ Augmentation (train only, off by default; compare in #22):
 - rotate: "none" | "90" (k * 90 deg around z plus random mirror) | "any" (any angle around z)
   Note: the target is the embedding of the north-up DOP crop and is NOT rotated with the points,
   so rotation teaches the encoder to ignore orientation. Whether this helps is open.
+- rot_copies: 1 (default) | 2 | 4 - EXPANDS the training set: every patch appears rot_copies times per epoch,
+  copy c turned by c * (360 / rot_copies) degrees (4 copies = 0, 90, 180, 270 deg), each copy with its own random
+  draw of the 10,000 points. 50,000 patches x 4 = 200,000 samples per epoch (an epoch takes 4x as long).
+  Same target for all copies. Use with rotate="none" (the random rotation of `rotate` is not combined with it).
 - jitter_m: Gaussian noise on x, y, z in metres (e.g. 0.02), clipped to 3 sigma
 
 The image itself is not loaded: the CLIP teacher is frozen, so its embeddings are computed once
@@ -78,6 +82,7 @@ class PatchPointDataset(Dataset):
         rgb_value: float = RGB_VALUE,
         min_points: int = MIN_POINTS,
         rotate: str = "none",
+        rot_copies: int = 1,
         jitter_m: float = 0.0,
         seed: int = 0,
         limit: int | None = None,
@@ -86,6 +91,10 @@ class PatchPointDataset(Dataset):
             raise ValueError(f"split must be one of {SPLITS}, got {split!r}")
         if rotate not in ROTATIONS:
             raise ValueError(f"rotate must be one of {ROTATIONS}, got {rotate!r}")
+        if rot_copies not in (1, 2, 4):
+            raise ValueError(f"rot_copies must be 1, 2 or 4 (quarter turns), got {rot_copies!r}")
+        if rot_copies > 1 and rotate != "none":
+            raise ValueError("rot_copies > 1 already defines the rotations; use it with rotate='none'")
         self.split = split
         self.points_dir = Path(points_dir)
         self.n_points = n_points
@@ -95,6 +104,8 @@ class PatchPointDataset(Dataset):
         # augmentation only in training; val/test must always see the unchanged input (comparable scores)
         self.rotate = rotate if self.train else "none"
         self.jitter_m = jitter_m if self.train else 0.0
+        # the expansion only exists for training; val/test always have exactly one unrotated copy per patch
+        self.rot_copies = rot_copies if self.train else 1
         self.seed = seed
         self.epoch = 0
         self._mmaps: dict[str, np.ndarray] = {}  # opened lazily, per DataLoader worker
@@ -129,10 +140,12 @@ class PatchPointDataset(Dataset):
         self.counts = sel["count"].to_numpy(np.int64)
         self.targets = torch.from_numpy(emb["emb"][[row_of[p] for p in self.patch_ids]].astype(np.float32))
         self.stats = {"split": split, "patches_in_split": n_split, "skipped_few_points": n_few,
-                      "skipped_no_target": n_no_target, "used": len(sel)}
+                      "skipped_no_target": n_no_target, "used": len(sel),
+                      "rot_copies": self.rot_copies, "samples_per_epoch": len(sel) * self.rot_copies}
 
     def __len__(self) -> int:
-        return len(self.patch_ids)
+        # samples per epoch = patches x rotated copies. Index i < n is copy 0 of patch i, n <= i < 2n is copy 1, ...
+        return len(self.patch_ids) * self.rot_copies
 
     def set_epoch(self, epoch: int) -> None:
         """New random points per epoch (train). With persistent_workers=True this must be set before
@@ -154,21 +167,29 @@ class PatchPointDataset(Dataset):
         return np.random.default_rng([self.seed, i])  # fixed per patch for val/test
 
     def __getitem__(self, i: int) -> dict:
+        # i runs over patches x copies; b = which patch, copy = which rotated copy of it (always 0 without expansion).
+        # The rng uses the full index i, so every copy gets its own random point sample.
+        b, copy = i % len(self.patch_ids), i // len(self.patch_ids)
         rng = self._rng(i)
         # 1. read the patch's points: rows start .. start+count of the tile file (x, y rel. to patch centre, HAG)
-        start, count = int(self.starts[i]), int(self.counts[i])
+        start, count = int(self.starts[b]), int(self.counts[b])
         # 2. sample exactly n_points (10,000): a patch has ~23,000 points on average, the model needs a fixed size
         if count >= self.n_points:
             pick = np.sort(rng.choice(count, self.n_points, replace=False))  # sorted = faster mmap read
         else:
             # rare small patches: use all points and fill up with random repeats
             pick = np.concatenate([np.arange(count), rng.integers(0, count, self.n_points - count)])
-        xyz = np.asarray(self._xyz(self.tiles[i])[start + pick], dtype=np.float32)
+        xyz = np.asarray(self._xyz(self.tiles[b])[start + pick], dtype=np.float32)
         xyz = xyz[rng.permutation(self.n_points)]  # random order for the ball query
 
         # 3. optional augmentation (train only). Coordinates are in metres around the patch centre, so a rotation
         #    around the vertical axis (z = HAG) only changes x, y. The target is NOT rotated (see module docstring).
-        if self.rotate == "90":
+        if self.rot_copies > 1:
+            # expanded training set: copy c is turned by c quarter turns (4 copies) or c * 2 (2 copies: 0 and 180 deg);
+            # fixed, not random, so each epoch contains every orientation of every patch exactly once
+            for _ in range(copy * (4 // self.rot_copies)):
+                xyz[:, [0, 1]] = np.stack([-xyz[:, 1], xyz[:, 0]], axis=1)
+        elif self.rotate == "90":
             k = int(rng.integers(4))  # 0..3 quarter turns
             for _ in range(k):
                 xyz[:, [0, 1]] = np.stack([-xyz[:, 1], xyz[:, 0]], axis=1)  # (x, y) -> (-y, x) = 90 degrees
@@ -189,7 +210,7 @@ class PatchPointDataset(Dataset):
         xyz /= self.scale_m
         rgb = np.full_like(xyz, self.rgb_value)
         points = torch.from_numpy(np.concatenate([xyz, rgb], axis=1).T.copy())  # (6, N)
-        return {"points": points, "target": self.targets[i], "patch_id": self.patch_ids[i], "n_points": count}
+        return {"points": points, "target": self.targets[b], "patch_id": self.patch_ids[b], "n_points": count}
 
     def metadata(self) -> dict:
         """Settings to store in checkpoints and embedding files (CLAUDE.md rule 4)."""
@@ -208,6 +229,7 @@ class PatchPointDataset(Dataset):
             "scale_m": self.scale_m,
             "rgb_value": self.rgb_value,
             "rotate": self.rotate,
+            "rot_copies": self.rot_copies,
             "jitter_m": self.jitter_m,
             "seed": self.seed,
         }

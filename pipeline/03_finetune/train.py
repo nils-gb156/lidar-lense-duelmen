@@ -253,6 +253,9 @@ def main() -> None:
     ap.add_argument("--freeze-backbone-epochs", type=int, default=1, help="train only the new head first")
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--rotate", default="none", choices=ROTATIONS, help="train augmentation (see dataset.py)")
+    ap.add_argument("--rot-copies", type=int, default=1, choices=[1, 2, 4],
+                    help="expand the train set: each patch appears N times per epoch, turned by 360/N degrees "
+                         "(4 = 0/90/180/270 deg, 50k -> 200k samples; an epoch takes N times longer). Use with --rotate none")
     ap.add_argument("--jitter-m", type=float, default=0.0)
     ap.add_argument("--n-points", type=int, default=10_000)
     ap.add_argument("--workers", type=int, default=8)
@@ -285,7 +288,8 @@ def main() -> None:
     # data: train for learning, val for model selection. The test split is never loaded here (CLAUDE.md rule 3).
     # Only the val set is deterministic (fixed points per patch); train gets new random points every epoch.
     ds_kw = dict(points_dir=args.points_dir, emb_file=args.emb, n_points=args.n_points, seed=args.seed)
-    train_ds = PatchPointDataset("train", rotate=args.rotate, jitter_m=args.jitter_m, limit=args.limit_train, **ds_kw)
+    train_ds = PatchPointDataset("train", rotate=args.rotate, rot_copies=args.rot_copies, jitter_m=args.jitter_m,
+                                 limit=args.limit_train, **ds_kw)
     val_ds = PatchPointDataset("val", limit=args.limit_val, **ds_kw)
     print(f"train: {train_ds.stats}\nval:   {val_ds.stats}")
     # reference: predict the mean train target for every patch (DOP embeddings share a large common

@@ -37,7 +37,7 @@ from torch.utils.data import DataLoader
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pipeline" / "03_finetune"))
 from dataset import EMB_FILE, POINTS_DIR, PatchPointDataset  # noqa: E402
-from train import OPENSHAPE_DIR, build_model  # noqa: E402
+from openshape_loader import OPENSHAPE_DIR, build_model  # noqa: E402
 
 MODELS_DIR = ROOT / "data" / "models"
 OUT_DIR = ROOT / "data" / "embeddings"

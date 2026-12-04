@@ -1,13 +1,13 @@
 # Literature notes – LiDAR Lens Dülmen
 
-PDFs are kept in the course folder, not in this repo. One section per source: core idea, what the project uses, key facts with page/figure.
+PDFs are kept locally in `docs/literature/` (ignored by git, never committed). One section per source: core idea, what the project uses, key facts with page/figure.
 
 ## Radford et al. (2021) – CLIP
 Radford, A., Kim, J. W., Hallacy, C., Ramesh, A., Goh, G., Agarwal, S., Sastry, G., Askell, A., Mishkin, P., Clark, J., Krueger, G., & Sutskever, I. (2021). Learning transferable visual models from natural language supervision. arXiv:2103.00020.
 
 - **Core idea:** an image encoder and a text encoder are trained jointly on 400 million (image, text) pairs from the internet. In each batch the matching pairs (diagonal of the N × N similarity matrix) must be more similar than all other pairs (contrastive pre-training, Fig. 1).
 - **Zero-shot:** class names are written into a prompt ("A photo of a {object}."), encoded by the text encoder; the closest text wins (Fig. 1, parts 2 and 3).
-- **Used in the project:** frozen CLIP image encoder as teacher for the DOP crops, CLIP text encoder for search queries. The project uses open_clip re-implementations (e.g. ViT-B/32 trained on LAION-2B), not the original OpenAI weights.
+- **Used in the project:** frozen CLIP image encoder as teacher for the DOP crops, CLIP text encoder for search queries. The weights used are not the original OpenAI weights but GeoRSCLIP ViT-H/14, loaded via open_clip.
 - **Figure for slides:** Fig. 1 (p. 2).
 
 ## Hess et al. (2023) – LidarCLIP
@@ -36,6 +36,29 @@ Xue, L., Gao, M., Xing, C., Martín-Martín, R., Wu, J., Xiong, C., Xu, R., Nieb
 - **Backbone-agnostic:** PointNet++, PointMLP, PointBERT; improves 3D classification and zero-shot classification (ModelNet40, ScanObjectNN).
 - **Used in the project:** candidate for pretrained encoder weights (ULIP / ULIP-2) as starting point. Limits: single objects instead of aerial scenes (domain gap), aligned to a different CLIP model than the project's teacher, old software stack.
 - **Figure for slides:** Fig. 1 (p. 1).
+
+## Yu et al. (2022) – Point-BERT
+Yu, X., Tang, L., Rao, Y., Huang, T., Zhou, J., & Lu, J. (2022). Point-BERT: Pre-training 3D point cloud transformers with masked point modeling. arXiv:2111.14819.
+
+- **Core idea:** BERT-style self-supervised pre-training for a standard Transformer on point clouds. The cloud is split into local patches (centres by farthest point sampling, neighbours by kNN), a mini-PointNet embeds each patch, and the Transformer learns to predict the discrete tokens of masked patches (Masked Point Modeling, Sec. 3).
+- **Tokenizer:** a dVAE with a DGCNN, vocabulary size 8192, learned before the pre-training (Sec. 3.1, 4.1). An auxiliary contrastive task (MoCo) adds high-level semantics (Sec. 3.3).
+- **Setup:** pre-training on ShapeNet; 1,024 points per object in 64 patches of 32 points; Transformer depth 12, width 384, 6 heads; 25–45 % of patches masked (Sec. 4.1). The input is xyz only (Sec. 3.1).
+- **Results:** ModelNet40 93.8 % (8k points, Tab. 1); ScanObjectNN PB-T50-RS 83.07 % (Tab. 4).
+- **Used in the project:** the architecture family of the encoder. The project does not use the Point-BERT weights but the OpenShape weights, whose PointBERT is scaled up (see below).
+- **Figure for slides:** Fig. 3 (p. 4).
+
+## Liu et al. (2023) – OpenShape
+Liu, M., Shi, R., Kuang, K., Zhu, Y., Li, X., Han, S., Cai, H., Porikli, F., & Su, H. (2023). OpenShape: Scaling up 3D shape representation towards open-world understanding. arXiv:2305.10764.
+
+- **Core idea:** a 3D encoder is aligned with the frozen CLIP text and image spaces by contrastive learning on (point cloud, text, image) triplets (Eq. 1, Fig. 2).
+- **Data:** 876 k shapes from Objaverse, ShapeNetCore, 3D-FUTURE and ABO; texts filtered and enriched; 10,000 points per shape, sampled from the mesh surface with colours from the textures (Sec. 3.2, 3.3).
+- **CLIP model:** mostly OpenCLIP ViT-bigG/14 (Sec. 3.1).
+- **Backbone:** PointBERT and SparseConv scale best (Sec. 3.4). The 32.3 M PointBERT has 12 layers, width 512, 8 heads, 384 patches (App., Tab. 4).
+- **Results (PointBERT):** zero-shot top-1 46.8 % on Objaverse-LVIS, 84.4 % on ModelNet40 (Tab. 2).
+- **Colour:** ablation "xyz only" vs. full: Objaverse-LVIS 39.6 vs. 42.0, ModelNet40 83.6 vs. 83.1 (Tab. 3; scaled SparseConv, not PointBERT).
+- **Limits named by the authors:** mainly synthetic training data, sim-to-real gap (Sec. 5).
+- **Used in the project:** pretrained backbone `openshape-pointbert-vitg14-rgb`, fine-tuned with a new 1024-dim head (see `docs/encoder_comparison.md`). The constant RGB = 0.4 for missing colour is not from the paper but from the README of the loader (https://huggingface.co/OpenShape/openshape-demo-support, accessed 2026-12-04).
+- **Figure for slides:** Fig. 2 (p. 4).
 
 ## Data documentation
 - Bezirksregierung Köln (2020). Nutzerinformationen für die 3D-Messdaten aus dem Laserscanning für NRW. Stand 02/2020. – Point classes (1, 2, 9, 17, 18, 20, 21, 24, 26); class 20 = last return not ground, used for building models; no dedicated building class.

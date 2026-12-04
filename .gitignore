@@ -1,3 +1,5 @@
+docs/literature/
+*.pdf
 data/
 *.laz
 *.copc.laz

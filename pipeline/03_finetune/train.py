@@ -27,7 +27,7 @@ Validation after every epoch, on all val patches (fixed points per patch):
 The checkpoint with the best val recall@1 is kept as best.pt.
 
 Output (one folder per run, default data/models/<run-name>/):
-    config.json   all arguments + data/model metadata + git commit
+    config.json   all arguments + data/model metadata
     log.jsonl     one line per epoch (train loss, val metrics, time, peak GPU memory)
     best.pt       model weights + metadata of the best epoch (val recall@1), used by embed_lidar.py
 
@@ -45,7 +45,6 @@ Usage:
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -106,17 +105,6 @@ def evaluate(model, loader, device, amp_dtype) -> dict:
         "val_r1_chance": 1 / n,
         "pred_norm_mean": pred.norm(dim=1).mean().item(),
     }
-
-
-def git_state() -> dict:
-    """Commit and uncommitted changes of the code, for reproducibility. None if git is not available."""
-    def git(*a):
-        return subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True, check=True).stdout.strip()
-    try:
-        return {"git_commit": git("rev-parse", "HEAD"),
-                "git_uncommitted_changes": bool(git("status", "--porcelain", "--untracked-files=no"))}
-    except (subprocess.CalledProcessError, OSError):
-        return {"git_commit": None, "git_uncommitted_changes": None}
 
 
 def save(path: Path, obj: dict) -> None:
@@ -212,7 +200,7 @@ def main() -> None:
         **mean_baseline,
     }
     config = {"args": vars(args), "meta": meta, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "torch": torch.__version__, "device": torch.cuda.get_device_name() if pin else "cpu", **git_state()}
+              "torch": torch.__version__, "device": torch.cuda.get_device_name() if pin else "cpu"}
     (run_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     print(f"device {config['device']}, amp {meta['amp']}, {n_params / 1e6:.1f} M parameters, "
           f"{steps_per_epoch} steps per epoch, run folder {run_dir}")

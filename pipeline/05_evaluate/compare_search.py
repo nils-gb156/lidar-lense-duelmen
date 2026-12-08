@@ -1,11 +1,12 @@
 """Text search with DOP, LiDAR and combined embeddings on one split, side by side.
 
 For every query one picture with three rows of top-10 hits:
-    DOP            GeoRSCLIP image embedding of the DOP crop (baseline A)
+    DOP            teacher image embedding of the DOP crop (baseline A)
     LiDAR          embedding of the point cloud from the fine-tuned encoder (embed_lidar.py)
     DOP + LiDAR    mean of both vectors (best joint method in LidarCLIP, Tab. 5)
 All three search the same patches (the patches of the LiDAR file, i.e. the split without the
-patches with < 1,000 points) with the same GeoRSCLIP text vector ("an aerial photo of <query>").
+patches with < 1,000 points) with the same text vector of the teacher ("an aerial photo of <query>").
+The teacher (CLIP model) is taken from the LiDAR embedding file.
 The thumbnails are DOP crops in every row, so the hits can be judged by eye.
 
 Precision@10 (manual check, CLAUDE.md "Evaluation"):
@@ -20,8 +21,8 @@ Also computed (no manual work): matching recall@k between LiDAR and DOP vectors 
 patches (check 1 of the evaluation design), written to metrics.json.
 
 Input:  data/embeddings/lidar_embeddings_<run>_<split>.npz (+ .meta.json)   from embed_lidar.py
-        data/embeddings/dop_image_embeddings_georsclip_vith14.npz (+ .meta.json)
-        data/embeddings/text_cache/georsclip_vith14.json (text vectors; filled on first use)
+        data/embeddings/dop_image_embeddings_<teacher>.npz (+ .meta.json)
+        data/embeddings/text_cache/<teacher>.json (text vectors; filled on first use)
         data/patches/patch_index.parquet, data/patches/thumbs/
 Output: data/evaluation/<run>_<split>/<nn>_<query>.png, scoring.csv, metrics.json (, blind_key.json)
 
@@ -48,9 +49,10 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pipeline" / "04_embed"))
 import compare_backbones as cb  # noqa: E402  (query list, text cache, contact sheets)
+sys.path.insert(0, str(ROOT / "pipeline" / "03_finetune"))
+from dataset import TEACHERS, teacher_file  # noqa: E402
 
 EMB_DIR = ROOT / "data" / "embeddings"
-DOP_EMB = EMB_DIR / "dop_image_embeddings_georsclip_vith14.npz"
 EVAL_DIR = ROOT / "data" / "evaluation"
 TOP_K = 10
 VARIANTS = ("DOP", "LiDAR", "DOP + LiDAR")
@@ -119,7 +121,7 @@ def main() -> None:
     ap.add_argument("--run", default="dl_v1")
     ap.add_argument("--split", default="val", choices=["val", "test"])
     ap.add_argument("--lidar", default=None, help="LiDAR embeddings (default: lidar_embeddings_<run>_<split>.npz)")
-    ap.add_argument("--dop", default=str(DOP_EMB))
+    ap.add_argument("--dop", default=None, help="DOP embeddings (default: those of the LiDAR file's teacher)")
     ap.add_argument("--queries", nargs="+", default=cb.QUERIES, help="default: the list in compare_backbones.py")
     ap.add_argument("--blind", action="store_true", help="rows A/B/C in random order per query")
     ap.add_argument("--force", action="store_true", help="overwrite an existing scoring.csv")
@@ -136,7 +138,10 @@ def main() -> None:
     if not lidar_npz.exists():
         sys.exit(f"{lidar_npz} missing: run pipeline/04_embed/embed_lidar.py --run {args.run} --split {args.split}")
     l_ids, l_emb, l_meta = load_emb(lidar_npz)
-    d_ids, d_emb, d_meta = load_emb(Path(args.dop))
+    teachers = [t for t, m in TEACHERS.items() if m["clip_pretrained"] == l_meta["clip_pretrained"]]
+    if not teachers:
+        sys.exit(f"{lidar_npz.name}: unknown CLIP weights {l_meta['clip_pretrained']!r}")
+    d_ids, d_emb, d_meta = load_emb(Path(args.dop) if args.dop else teacher_file(teachers[0]))
 
     # CLAUDE.md rule 1: LiDAR encoder, DOP embeddings and text encoder must share the CLIP model
     for k in ("clip_arch", "clip_pretrained"):

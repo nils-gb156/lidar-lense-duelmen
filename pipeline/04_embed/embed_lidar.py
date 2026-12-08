@@ -1,8 +1,8 @@
 """LiDAR embeddings: encode point cloud patches with a fine-tuned checkpoint from train.py.
 
 For every patch of the chosen split, the fine-tuned OpenShape PointBERT encoder turns the
-point cloud into a 1024-dim vector in the GeoRSCLIP space. These vectors can be searched with
-the GeoRSCLIP text encoder, exactly like the DOP image embeddings.
+point cloud into a 1024-dim vector in the CLIP space of the teacher it was trained against (read from the
+checkpoint). These vectors can be searched with that teacher's text encoder, like its DOP image embeddings.
 
 The point input is built with the settings stored in the checkpoint (number of points, 25 m
 scale, RGB value) and the fixed per-patch sampling of the val/test dataset, so the result is
@@ -12,7 +12,7 @@ Rule 3 (CLAUDE.md): use the val split for development; embed the test split only
 final evaluation, after all settings are fixed.
 
 Input:  data/models/<run>/best.pt (or --ckpt)                              from train.py
-        data/processed/patch_points/, dop_image_embeddings_georsclip_vith14  (see dataset.py)
+        data/processed/patch_points/, dop_image_embeddings_<teacher>  (see dataset.py)
 Output: data/embeddings/lidar_embeddings_<run>_<split>.npz   ids (patch_id), emb (N x 1024, L2-normalised)
         data/embeddings/lidar_embeddings_<run>_<split>.meta.json
 
@@ -36,7 +36,7 @@ from torch.utils.data import DataLoader
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pipeline" / "03_finetune"))
-from dataset import EMB_FILE, POINTS_DIR, PatchPointDataset  # noqa: E402
+from dataset import POINTS_DIR, PatchPointDataset  # noqa: E402
 from openshape_loader import OPENSHAPE_DIR, build_model  # noqa: E402
 
 MODELS_DIR = ROOT / "data" / "models"
@@ -49,7 +49,7 @@ def main() -> None:
     ap.add_argument("--ckpt", default=None, help="checkpoint path (default: data/models/<run>/best.pt)")
     ap.add_argument("--split", default="val", choices=["train", "val", "test"])
     ap.add_argument("--points-dir", default=str(POINTS_DIR))
-    ap.add_argument("--emb", default=str(EMB_FILE), help="GeoRSCLIP DOP embeddings (for the CLIP check)")
+    ap.add_argument("--emb", default=None, help="DOP embeddings of the teacher (default: from the checkpoint)")
     ap.add_argument("--openshape-dir", default=str(OPENSHAPE_DIR))
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--workers", type=int, default=4)
@@ -69,10 +69,11 @@ def main() -> None:
     cmeta = ck["meta"]
     print(f"checkpoint {ckpt_path} (epoch {ck.get('epoch')}), CLIP {cmeta['clip_arch']} / {cmeta['clip_pretrained']}")
 
-    # same input settings as in training; the dataset checks that the DOP embeddings are GeoRSCLIP
+    # same input settings as in training; the dataset checks that the DOP embeddings fit the teacher
     ds = PatchPointDataset(
         args.split,
         points_dir=args.points_dir,
+        teacher=cmeta["target_backbone"],  # also stored by older checkpoints (dl_v1, dl_v2)
         emb_file=args.emb,
         n_points=cmeta["n_points"],
         scale_m=cmeta["scale_m"],
@@ -121,6 +122,7 @@ def main() -> None:
         "checkpoint_val": ck.get("val"),
         "model": cmeta.get("model"),
         "model_version": cmeta.get("model_version"),
+        "teacher": cmeta["target_backbone"],
         "clip_arch": cmeta["clip_arch"],
         "clip_pretrained": cmeta["clip_pretrained"],
         "clip_weights_source": cmeta.get("clip_weights_source"),

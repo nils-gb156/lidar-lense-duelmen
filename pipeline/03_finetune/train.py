@@ -1,7 +1,8 @@
-"""Fine-tune OpenShape PointBERT so that point cloud patches map to GeoRSCLIP DOP embeddings (issue #22).
+"""Fine-tune OpenShape PointBERT so that point cloud patches map to CLIP DOP embeddings (issue #22).
 
 LidarCLIP-style distillation:
-- teacher: GeoRSCLIP ViT-H/14 embedding of the DOP 2024 crop of each patch (precomputed, frozen)
+- teacher: --teacher georsclip_vith14 (default) or openclip_vith14: embedding of the DOP 2024 crop of each
+  patch (precomputed, frozen)
 - student: OpenShape PointBERT backbone (pretrained) + NEW head LayerNorm(512) -> Linear(512, 1024)
   (model building: openshape_loader.py)
 - loss: MSE between student output and the L2-normalised target vector (LidarCLIP, Tab. 4), summed over
@@ -10,7 +11,11 @@ LidarCLIP-style distillation:
 - data: pipeline/03_finetune/dataset.py (10,000 points, x, y, HAG / 25 m, RGB 0.4)
 - splits: train for training, val for model selection; the test split is never loaded here
 
-The two experiments differ only in --rot-copies:
+Runs that are compared with each other differ in one option only (--teacher or --rot-copies).
+Loss and recall of different teachers are NOT directly comparable (different target spaces, each with its
+own mean-vector reference); compare teachers by precision@10.
+
+--rot-copies:
     --rot-copies 1   every train patch once per epoch (plain fine-tuning)
     --rot-copies 4   every train patch four times per epoch, turned by 0 / 90 / 180 / 270 degrees
                      (4x the train data, an epoch takes 4x as long; the target stays the same)
@@ -22,8 +27,8 @@ Validation after every epoch, on all val patches (fixed points per patch):
 The checkpoint with the best val recall@1 is kept as best.pt.
 
 Output (one folder per run, default data/models/<run-name>/):
-    config.json   all arguments + data/model metadata
-    log.jsonl     one line per epoch (train loss, val metrics, time)
+    config.json   all arguments + data/model metadata + git commit
+    log.jsonl     one line per epoch (train loss, val metrics, time, peak GPU memory)
     best.pt       model weights + metadata of the best epoch (val recall@1), used by embed_lidar.py
 
 Hyperparameter defaults are starting values, not tuned.
@@ -31,7 +36,8 @@ Hyperparameter defaults are starting values, not tuned.
 Usage:
     # quick test on the laptop (MX550): few patches, small batch
     python pipeline/03_finetune/train.py --run-name smoke --limit-train 64 --limit-val 32 --batch-size 2 --epochs 2 --workers 0
-    # the two experiments (training PC)
+    # experiments (training PC)
+    python pipeline/03_finetune/train.py --run-name dl_v2_openclip --teacher openclip_vith14 --epochs 15 --batch-size 16 --workers 8
     python pipeline/03_finetune/train.py --run-name plain --rot-copies 1 --batch-size 16 --workers 8
     python pipeline/03_finetune/train.py --run-name rot4  --rot-copies 4 --batch-size 16 --workers 8
 """
@@ -39,6 +45,7 @@ Usage:
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -50,7 +57,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dataset import EMB_FILE, POINTS_DIR, PatchPointDataset  # noqa: E402
+from dataset import DEFAULT_TEACHER, POINTS_DIR, TEACHERS, PatchPointDataset, teacher_file  # noqa: E402
 from openshape_loader import BACKBONE_DIM, OPENSHAPE_DIR, OPENSHAPE_MODEL, build_model  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -101,6 +108,17 @@ def evaluate(model, loader, device, amp_dtype) -> dict:
     }
 
 
+def git_state() -> dict:
+    """Commit and uncommitted changes of the code, for reproducibility. None if git is not available."""
+    def git(*a):
+        return subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True, check=True).stdout.strip()
+    try:
+        return {"git_commit": git("rev-parse", "HEAD"),
+                "git_uncommitted_changes": bool(git("status", "--porcelain", "--untracked-files=no"))}
+    except (subprocess.CalledProcessError, OSError):
+        return {"git_commit": None, "git_uncommitted_changes": None}
+
+
 def save(path: Path, obj: dict) -> None:
     # write to a temporary file, then rename: a crash during saving never leaves a broken checkpoint
     tmp = path.with_suffix(".tmp")
@@ -111,6 +129,8 @@ def save(path: Path, obj: dict) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-name", default=None, help="output folder name (default: timestamp)")
+    ap.add_argument("--teacher", default=DEFAULT_TEACHER, choices=list(TEACHERS),
+                    help=f"CLIP model whose DOP embeddings are the targets (default {DEFAULT_TEACHER})")
     ap.add_argument("--rot-copies", type=int, default=1, choices=[1, 4],
                     help="1 = plain training, 4 = every train patch also turned by 90 / 180 / 270 degrees")
     ap.add_argument("--epochs", type=int, default=30)
@@ -124,9 +144,10 @@ def main() -> None:
     ap.add_argument("--limit-val", type=int, default=None, help="only the first N val patches (tests)")
     ap.add_argument("--out-dir", default=str(MODELS_DIR), help="parent folder of the run folders")
     ap.add_argument("--points-dir", default=str(POINTS_DIR))
-    ap.add_argument("--emb", default=str(EMB_FILE))
+    ap.add_argument("--emb", default=None, help="DOP embedding file (default: the file of --teacher)")
     ap.add_argument("--openshape-dir", default=str(OPENSHAPE_DIR))
     args = ap.parse_args()
+    args.emb = args.emb or str(teacher_file(args.teacher))  # store the path actually used in config.json
 
     # reproducibility: fixed seeds for model init, shuffling and point sampling
     torch.manual_seed(args.seed)
@@ -145,9 +166,10 @@ def main() -> None:
 
     # data: train for learning, val for model selection. The test split is never loaded here (CLAUDE.md rule 3).
     # Only the val set is deterministic (fixed points per patch); train gets new random points every epoch.
-    ds_kw = dict(points_dir=args.points_dir, emb_file=args.emb, seed=args.seed)
+    ds_kw = dict(points_dir=args.points_dir, teacher=args.teacher, emb_file=args.emb, seed=args.seed)
     train_ds = PatchPointDataset("train", rot_copies=args.rot_copies, limit=args.limit_train, **ds_kw)
     val_ds = PatchPointDataset("val", limit=args.limit_val, **ds_kw)
+    print(f"teacher: {args.teacher}")
     print(f"train: {train_ds.stats}\nval:   {val_ds.stats}")
     # reference: predict the mean train target for every patch (DOP embeddings share a large common
     # direction, so this already gives a high cosine; the model must beat it to have learned anything)
@@ -161,7 +183,7 @@ def main() -> None:
     pin = device.type == "cuda"  # pinned memory speeds up CPU -> GPU copies of the batches
     val_dl = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=pin)
 
-    # model: pretrained backbone + new head; out_dim = 1024 = size of the GeoRSCLIP target vectors
+    # model: pretrained backbone + new head; out_dim = size of the teacher's target vectors
     model = build_model(Path(args.openshape_dir), out_dim=train_ds.targets.shape[1]).to(device)
     # two learning rates: the pretrained backbone is changed carefully (small LR), the new head, which
     # starts from zero, learns faster
@@ -190,7 +212,7 @@ def main() -> None:
         **mean_baseline,
     }
     config = {"args": vars(args), "meta": meta, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "torch": torch.__version__, "device": torch.cuda.get_device_name() if pin else "cpu"}
+              "torch": torch.__version__, "device": torch.cuda.get_device_name() if pin else "cpu", **git_state()}
     (run_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     print(f"device {config['device']}, amp {meta['amp']}, {n_params / 1e6:.1f} M parameters, "
           f"{steps_per_epoch} steps per epoch, run folder {run_dir}")
@@ -204,6 +226,8 @@ def main() -> None:
                               pin_memory=pin, drop_last=True,
                               generator=torch.Generator().manual_seed(args.seed * 1000 + epoch))
         model.train()
+        if pin:
+            torch.cuda.reset_peak_memory_stats()
         t0, losses = time.time(), []
         for step, batch in enumerate(train_dl):
             pts = batch["points"].to(device, non_blocking=True)
@@ -211,21 +235,26 @@ def main() -> None:
             # one training step: forward pass -> loss -> backward -> optimizer step
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 out = model(pts)
-            loss = loss_fn(out, tgt)  # MSE to the GeoRSCLIP vector of the patch's DOP crop
+            loss = loss_fn(out, tgt)  # MSE to the teacher vector of the patch's DOP crop
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             losses.append(loss.item())
             if step % 10 == 0 or step == steps_per_epoch - 1:
+                # allocated = tensors in use, reserved = held by PyTorch's allocator (nvidia-smi shows even more)
+                mem = (f" | GPU peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB allocated, "
+                       f"{torch.cuda.max_memory_reserved() / 1e9:.1f} GB reserved") if pin else ""
                 print(f"  epoch {epoch} step {step + 1}/{steps_per_epoch} loss {np.mean(losses[-50:]):.4f} "
-                      f"| {(step + 1) * args.batch_size / (time.time() - t0):.1f} patches/s", flush=True)
+                      f"| {(step + 1) * args.batch_size / (time.time() - t0):.1f} patches/s{mem}", flush=True)
         t_train = time.time() - t0
+        gpu_mem = {"gpu_peak_allocated_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
+                   "gpu_peak_reserved_gb": round(torch.cuda.max_memory_reserved() / 1e9, 2)} if pin else {}
 
         # validation after every epoch; one JSON line per epoch goes to log.jsonl (used for plots / docs)
         t1 = time.time()
         val = evaluate(model, val_dl, device, amp_dtype)
         rec = {"epoch": epoch, "train_mse": float(np.mean(losses)), **val,
-               "train_seconds": round(t_train, 1), "val_seconds": round(time.time() - t1, 1)}
+               "train_seconds": round(t_train, 1), "val_seconds": round(time.time() - t1, 1), **gpu_mem}
         with open(run_dir / "log.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
         print(f"epoch {epoch}: train loss {rec['train_mse']:.4f} | val loss {val['val_mse']:.4f} "

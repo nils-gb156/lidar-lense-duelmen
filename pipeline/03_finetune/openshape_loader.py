@@ -1,4 +1,4 @@
-"""Load the pretrained OpenShape PointBERT and give it a new head for the GeoRSCLIP space.
+"""Load the pretrained OpenShape PointBERT and give it a new head for the teacher's CLIP space.
 
 This file only contains the glue needed to run OpenShape's research code on current PyTorch. It has nothing to do
 with the training itself (see train.py); embed_lidar.py uses it as well to rebuild the model before loading
@@ -90,7 +90,7 @@ def fp32_forward(module: nn.Module) -> None:
 
 
 def build_model(loader_dir: Path, out_dim: int) -> nn.Module:
-    """Pretrained OpenShape PointBERT (backbone `ppat`) with a new head `proj` for the GeoRSCLIP space.
+    """Pretrained OpenShape PointBERT (backbone `ppat`) with a new head `proj` for the teacher's CLIP space.
 
     The model is: points (B, 6, N) -> ppat (point patch transformer) -> 512-dim feature -> proj -> out_dim.
     """
@@ -104,7 +104,7 @@ def build_model(loader_dir: Path, out_dim: int) -> nn.Module:
     finally:
         torch.load = _load
     # replace the pretrained head (512 -> 1280, maps into OpenCLIP bigG space) by a new one into the
-    # GeoRSCLIP space (1024). Zero-init: the first prediction is the zero vector, so the freshly created layer
+    # teacher's space (1024 for both ViT-H/14 teachers). Zero-init: the first prediction is the zero vector, so the freshly created layer
     # does not send large random gradients into the pretrained backbone at the start of training.
     head = nn.Sequential(nn.LayerNorm(BACKBONE_DIM), nn.Linear(BACKBONE_DIM, out_dim))
     nn.init.zeros_(head[1].weight)

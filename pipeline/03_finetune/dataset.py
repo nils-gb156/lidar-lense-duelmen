@@ -1,9 +1,9 @@
-"""PyTorch dataset: point cloud patch -> GeoRSCLIP DOP embedding (issue #15).
+"""PyTorch dataset: point cloud patch -> CLIP DOP embedding of the chosen teacher (issue #15).
 
 One item = one 50 m patch:
     points   float32 (6, N)  x, y, HAG divided by 25 m, then RGB = 0.4 constant
                              (OpenShape PointBERT input layout (B, 6, N), z up)
-    target   float32 (1024,) GeoRSCLIP ViT-H/14 embedding of the DOP 2024 crop (L2-normalised)
+    target   float32 (1024,) teacher embedding of the DOP 2024 crop (L2-normalised)
     patch_id str
 
 Input settings (see CLAUDE.md "Points per patch"):
@@ -22,10 +22,12 @@ rot_copies (train only): 1 = every patch once. 4 = every patch four times per ep
 points (4x the train data). The target is the same for all copies. val / test always use one unrotated copy.
 
 The image itself is not loaded: the CLIP teacher is frozen, so its embeddings are computed once
-(pipeline/04_embed/embed_georsclip.py) and only the vectors are needed.
+(pipeline/04_embed/embed_<family>.py) and only the vectors are needed.
+
+Teachers (see TEACHERS): georsclip_vith14 (default), openclip_vith14.
 
 Input:  data/processed/patch_points/  (index.parquet, <tile>_xyz.npy, meta.json)  from make_patch_points.py
-        data/embeddings/dop_image_embeddings_georsclip_vith14.npz (+ .meta.json)  from embed_georsclip.py
+        data/embeddings/dop_image_embeddings_<teacher>.npz (+ .meta.json)  from embed_<family>.py
 """
 
 import json
@@ -38,17 +40,27 @@ from torch.utils.data import Dataset
 
 ROOT = Path(__file__).resolve().parents[2]
 POINTS_DIR = ROOT / "data" / "processed" / "patch_points"
-EMB_FILE = ROOT / "data" / "embeddings" / "dop_image_embeddings_georsclip_vith14.npz"
+EMB_DIR = ROOT / "data" / "embeddings"
 
-EXPECTED_CLIP = {"clip_arch": "ViT-H-14", "clip_pretrained": "RS5M_ViT-H-14.pt"}  # CLAUDE.md rule 1
+# teacher name -> CLIP model its embeddings must come from (checked when loading, CLAUDE.md rule 1)
+TEACHERS = {
+    "georsclip_vith14": {"clip_arch": "ViT-H-14", "clip_pretrained": "RS5M_ViT-H-14.pt"},
+    "openclip_vith14": {"clip_arch": "ViT-H-14", "clip_pretrained": "laion2b_s32b_b79k"},
+}
+DEFAULT_TEACHER = "georsclip_vith14"
 N_POINTS = 10_000
 SCALE_M = 25.0
 RGB_VALUE = 0.4
 MIN_POINTS = 1_000
 
 
+def teacher_file(teacher: str) -> Path:
+    """Default DOP embedding file of a teacher."""
+    return EMB_DIR / f"dop_image_embeddings_{teacher}.npz"
+
+
 class PatchPointDataset(Dataset):
-    """One item = (point cloud of one 50 m patch, GeoRSCLIP vector of the same patch's DOP crop).
+    """One item = (point cloud of one 50 m patch, teacher vector of the same patch's DOP crop).
 
     Each tile has one big .npy file with the points of all its patches. It is memory-mapped, and __getitem__
     reads only the rows (start, count) of its patch. Which patches belong to train / val / test comes from the
@@ -58,7 +70,8 @@ class PatchPointDataset(Dataset):
         self,
         split: str,
         points_dir: Path | str = POINTS_DIR,
-        emb_file: Path | str = EMB_FILE,
+        teacher: str = DEFAULT_TEACHER,
+        emb_file: Path | str | None = None,
         n_points: int = N_POINTS,
         scale_m: float = SCALE_M,
         rgb_value: float = RGB_VALUE,
@@ -70,7 +83,10 @@ class PatchPointDataset(Dataset):
             raise ValueError(f"split must be train, val or test, got {split!r}")
         if rot_copies not in (1, 4):
             raise ValueError(f"rot_copies must be 1 or 4, got {rot_copies!r}")
+        if teacher not in TEACHERS:
+            raise ValueError(f"teacher must be one of {list(TEACHERS)}, got {teacher!r}")
         self.split = split
+        self.teacher = teacher
         self.points_dir = Path(points_dir)
         self.n_points = n_points
         self.scale_m = scale_m
@@ -82,10 +98,10 @@ class PatchPointDataset(Dataset):
         self._mmaps: dict[str, np.ndarray] = {}  # opened lazily, per DataLoader worker
 
         # targets (teacher vectors) + CLIP consistency check (CLAUDE.md rule 1): refuse to start if the
-        # embedding file was not made with GeoRSCLIP ViT-H/14, so the student can never learn a mixed-up target space
-        emb_file = Path(emb_file)
+        # embedding file was not made with the chosen teacher, so the student can never learn a mixed-up target space
+        emb_file = Path(emb_file) if emb_file else teacher_file(teacher)
         self.emb_meta = json.loads(emb_file.with_suffix(".meta.json").read_text(encoding="utf-8"))
-        for k, v in EXPECTED_CLIP.items():
+        for k, v in TEACHERS[teacher].items():
             if self.emb_meta.get(k) != v:
                 raise ValueError(f"{emb_file.name}: {k} = {self.emb_meta.get(k)!r}, expected {v!r} (CLIP consistency)")
         emb = np.load(emb_file)
@@ -162,6 +178,7 @@ class PatchPointDataset(Dataset):
     def metadata(self) -> dict:
         """Settings to store in checkpoints and embedding files (CLAUDE.md rule 4)."""
         return {
+            "teacher": self.teacher,
             "clip_arch": self.emb_meta.get("clip_arch"),
             "clip_pretrained": self.emb_meta.get("clip_pretrained"),
             "clip_weights_source": self.emb_meta.get("weights_source"),

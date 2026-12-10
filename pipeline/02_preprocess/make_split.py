@@ -1,26 +1,38 @@
 """Geographic train / val / test split of the Duelmen patches (CLAUDE.md rule 3).
 
 Neighbouring patches look alike, so a random split per patch would leak information
-from training into the test. Instead, whole blocks of tiles are assigned to one split:
-the 1 km tiles are grouped into blocks of --block x --block km, the blocks are shuffled
-with a fixed seed and assigned greedily so that the patch counts come close to the
-target shares (default 70 / 10 / 20).
+from training into the test. Instead, whole square blocks (default 500 m x 500 m =
+10 x 10 patches) are assigned to one split.
+
+Stratification: a pure random block assignment can leave val or test without towns
+(only fields and forests). Therefore every block gets a "structure" score = share of
+points in LAZ class 20 (last return, not ground: buildings, cars, ...; from
+data/analysis/laz/patch_stats.parquet). The blocks are cut into strata by quantiles of
+this score, and every stratum is divided into train / val / test on its own. So each
+split gets about the same mix of open land, settlement and dense structures.
+Class 20 is only a proxy for "built-up" (NOT verified against OSM or the DOP): check the
+per-split table that the script prints and look at the blocks on a map.
 
 Use:
     train  training of the point cloud encoder (Duelmen prototype)
     val    every choice: CLIP teacher, encoder, hyperparameters, thresholds
     test   only the final evaluation, never for decisions
 
-The split is written into the column "split" of the patch index. An existing split is
-kept unless --force is given, so results stay comparable.
+The split is written into the column "split" of the patch index and of
+data/processed/patch_points/index.parquet (if it exists). An existing split is kept
+unless --force is given, so results stay comparable. After a new split, every earlier
+training run and embedding is no longer comparable: retrain and re-embed.
 
 Input:  data/patches/patch_index.parquet
-Output: data/patches/patch_index.parquet   (column split added)
-        data/patches/split_blocks.csv        (block -> split, for documentation)
+        data/analysis/laz/patch_stats.parquet   (patch_id, n_valid, n_class20; optional)
+Output: data/patches/patch_index.parquet        (column split replaced)
+        data/processed/patch_points/index.parquet (column split replaced, if present)
+        data/patches/split_blocks.csv           (block -> split, for documentation / map)
+        data/patches/split_blocks_old.csv       (previous block table, kept on --force)
 
 Usage:
-    python pipeline/02_preprocess/make_split.py
-    python pipeline/02_preprocess/make_split.py --block 2 --shares 0.7 0.1 0.2 --seed 42 --force
+    python pipeline/02_preprocess/make_split.py --force
+    python pipeline/02_preprocess/make_split.py --block-m 500 --shares 0.7 0.15 0.15 --seed 42 --force
 """
 
 import argparse
@@ -34,49 +46,62 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[2]
 PATCH_INDEX = ROOT / "data" / "patches" / "patch_index.parquet"
 BLOCKS_CSV = ROOT / "data" / "patches" / "split_blocks.csv"
+BLOCKS_CSV_OLD = ROOT / "data" / "patches" / "split_blocks_old.csv"
+PATCH_STATS = ROOT / "data" / "analysis" / "laz" / "patch_stats.parquet"
+POINTS_INDEX = ROOT / "data" / "processed" / "patch_points" / "index.parquet"
 # order matters: it is the order of the --shares arguments (TRAIN VAL TEST)
 SPLITS = ("train", "val", "test")
 
 
-def tile_xy(tile: pd.Series) -> tuple[pd.Series, pd.Series]:
-    """'32_377_5741' -> (377, 5741)  (easting_km, northing_km of the tile's lower-left corner)."""
-    parts = tile.str.split("_", expand=True)
-    return parts[1].astype(int), parts[2].astype(int)
+def assign_stratum(counts: pd.Series, shares: list[float], rng: np.random.Generator) -> dict:
+    """Greedy assignment inside one stratum.
 
-
-def assign_blocks(counts: pd.Series, shares: list[float], seed: int) -> dict:
-    """Greedy: each shuffled block goes to the split that is furthest below its target.
-
-    counts: patches per block (index = block id). Blocks differ in size (blocks at the
-    boundary are only partly inside Duelmen), so the shares are matched on patch counts,
-    not on block counts, and are only approximately reached.
+    counts: patches per block (index = block id) of this stratum. The shuffled blocks go
+    one by one to the split with the largest relative deficit (target - filled) / target,
+    so every split gets its share of THIS stratum (matched on patch counts, not on block
+    counts, because blocks at the boundary are only partly inside Duelmen).
     Returns {block id: split name}.
     """
-    rng = np.random.default_rng(seed)
-    order = counts.index.to_numpy()
+    order = counts.index.to_numpy().copy()
     rng.shuffle(order)  # random block order, reproducible through the seed
     total = counts.sum()
-    # target number of patches per split
     target = {s: share * total for s, share in zip(SPLITS, shares)}
-    filled = {s: 0 for s in SPLITS}  # patches assigned so far
+    filled = {s: 0 for s in SPLITS}
     out = {}
-    # the smaller splits (val, test) first get one block each, so none stays empty
-    for s, block in zip(("test", "val"), order[:2]):
-        out[block] = s
-        filled[s] += counts[block]
-    for block in order[2:]:
-        # relative deficit (target - filled) / target: the split that is proportionally
-        # emptiest gets the next block, so val/test are not starved by the big train share
+    for block in order:
         s = max(SPLITS, key=lambda k: (target[k] - filled[k]) / target[k])
         out[block] = s
         filled[s] += counts[block]
     return out
 
 
+def structure_score(patches: pd.DataFrame) -> pd.Series:
+    """Patch-weighted share of class-20 points per block, or None if the stats are missing."""
+    if not PATCH_STATS.exists():
+        print(f"WARNING: {PATCH_STATS} not found, no stratification (pure random blocks)")
+        return None
+    try:
+        stats = pd.read_parquet(PATCH_STATS, columns=["patch_id", "n_valid", "n_class20"])
+    except Exception as e:  # missing columns / unreadable file
+        print(f"WARNING: could not read patch_id, n_valid, n_class20 from {PATCH_STATS} ({e}); "
+              "no stratification (pure random blocks)")
+        return None
+    m = patches[["patch_id", "block"]].merge(stats, on="patch_id", how="left")
+    if m["n_valid"].isna().all():
+        print("WARNING: no patch_id of the patch index found in patch_stats.parquet; "
+              "no stratification (pure random blocks)")
+        return None
+    g = m.groupby("block")[["n_class20", "n_valid"]].sum()
+    return (g["n_class20"] / g["n_valid"].replace(0, np.nan)).fillna(0.0)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--block", type=int, default=2, help="block edge length in tiles (km), default 2")
-    ap.add_argument("--shares", type=float, nargs=3, default=[0.7, 0.1, 0.2], metavar=("TRAIN", "VAL", "TEST"))
+    ap.add_argument("--block-m", type=int, default=500, help="block edge length in metres, default 500")
+    ap.add_argument("--shares", type=float, nargs=3, default=[0.7, 0.15, 0.15], metavar=("TRAIN", "VAL", "TEST"))
+    ap.add_argument("--strata-quantiles", type=float, nargs="*", default=[0.5, 0.75, 0.9],
+                    help="quantiles of the structure score that separate the strata "
+                         "(default 0.5 0.75 0.9 = 4 strata; empty = no stratification)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--force", action="store_true", help="overwrite an existing split")
     args = ap.parse_args()
@@ -89,33 +114,70 @@ def main() -> None:
     patches = gpd.read_parquet(PATCH_INDEX)
     # keep an existing split: a changed split would silently invalidate all earlier results
     if "split" in patches.columns and patches["split"].notna().all() and not args.force:
-        print(f"split exists, keeping it (use --force to rebuild):")
+        print("split exists, keeping it (use --force to rebuild):")
         print(patches["split"].value_counts().reindex(SPLITS).to_string())
         return
 
-    # block id = integer division of the tile coordinates, e.g. 2 km blocks: tile 377/5741 -> block 188_2870
-    tx, ty = tile_xy(patches["tile"])
-    patches["block"] = (tx // args.block).astype(str) + "_" + (ty // args.block).astype(str)
+    # block id from the patch centre (EPSG:25832, metres): floor(x / block), floor(y / block)
+    cx, cy = patches.geometry.centroid.x, patches.geometry.centroid.y
+    bx = np.floor(cx / args.block_m).astype(int)
+    by = np.floor(cy / args.block_m).astype(int)
+    patches["block"] = bx.astype(str) + "_" + by.astype(str)
     counts = patches.groupby("block").size()
-    if len(counts) < 3:
-        sys.exit(f"only {len(counts)} blocks, use a smaller --block")
+    if len(counts) < 3 * max(1, len(args.strata_quantiles) + 1):
+        sys.exit(f"only {len(counts)} blocks, use a smaller --block-m or fewer strata")
 
-    mapping = assign_blocks(counts, args.shares, args.seed)
+    # strata by quantiles of the structure score
+    score = structure_score(patches) if args.strata_quantiles else None
+    if score is None:
+        stratum = pd.Series(0, index=counts.index)
+    else:
+        edges = np.quantile(score.reindex(counts.index), sorted(args.strata_quantiles))
+        stratum = pd.Series(np.searchsorted(edges, score.reindex(counts.index).to_numpy(), side="right"),
+                            index=counts.index)
+
+    rng = np.random.default_rng(args.seed)
+    mapping = {}
+    for st in sorted(stratum.unique()):
+        mapping.update(assign_stratum(counts[stratum == st], args.shares, rng))
     patches["split"] = patches["block"].map(mapping)
 
-    # block table for documentation / plotting the split on a map
+    # keep the previous block table before it is overwritten
+    if BLOCKS_CSV.exists():
+        BLOCKS_CSV.replace(BLOCKS_CSV_OLD)
+    blocks = pd.DataFrame({"block": counts.index, "n_patches": counts.values,
+                           "structure": (score.reindex(counts.index).values if score is not None else np.nan),
+                           "stratum": stratum.values,
+                           "split": [mapping[b] for b in counts.index]})
     BLOCKS_CSV.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame({"block": counts.index, "n_patches": counts.values,
-                  "split": [mapping[b] for b in counts.index]}).to_csv(BLOCKS_CSV, index=False)
+    blocks.to_csv(BLOCKS_CSV, index=False)
+
     patches = patches.drop(columns="block")  # helper column, not part of the index
     patches.to_parquet(PATCH_INDEX)
 
+    # the point arrays index carries its own copy of the split (used by dataset.py)
+    if POINTS_INDEX.exists():
+        idx = pd.read_parquet(POINTS_INDEX)
+        idx["split"] = idx["patch_id"].map(patches.set_index("patch_id")["split"])
+        idx.to_parquet(POINTS_INDEX)
+        print(f"updated split in {POINTS_INDEX}")
+    else:
+        print(f"{POINTS_INDEX} not found: run make_patch_points.py or re-run this script afterwards")
+
     n = patches["split"].value_counts().reindex(SPLITS)
-    print(f"{len(counts)} blocks of {args.block} x {args.block} km, seed {args.seed}")
+    print(f"{len(counts)} blocks of {args.block_m} x {args.block_m} m, seed {args.seed}, "
+          f"{stratum.nunique()} strata")
     for s in SPLITS:
         print(f"  {s:5s} {n[s]:6d} patches ({n[s] / len(patches):.1%}), "
               f"{sum(v == s for v in mapping.values())} blocks")
-    print(f"saved {PATCH_INDEX} and {BLOCKS_CSV}")
+    if score is not None:
+        # control: does every split contain towns? (blocks per stratum and mean structure score per split)
+        print("\nblocks per stratum and split (stratum 0 = least structure, last = most):")
+        print(pd.crosstab(blocks["stratum"], blocks["split"]).reindex(columns=list(SPLITS)).to_string())
+        print("\nstructure score (class-20 share) per split, patch-weighted blocks:")
+        q = blocks.groupby("split")["structure"].describe(percentiles=[0.5, 0.9]).reindex(list(SPLITS))
+        print(q[["mean", "50%", "90%", "max"]].round(3).to_string())
+    print(f"\nsaved {PATCH_INDEX} and {BLOCKS_CSV}")
 
 
 if __name__ == "__main__":

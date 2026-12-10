@@ -41,3 +41,5 @@ dependencies:
       - torch.redstone==0.0.6
       - einops
       - huggingface_hub
+      # 3D patch viewer (pipeline/02_preprocess/view_patch.py)
+      - open3d

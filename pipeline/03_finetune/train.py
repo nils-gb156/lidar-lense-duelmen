@@ -24,12 +24,21 @@ Validation after every epoch, on all val patches (fixed points per patch):
 - matching recall@k: rank of the patch's own DOP vector among all val DOP vectors
   (cosine similarity of the normalised student output); chance level for recall@1 = 1 / n_val
 - mean cosine similarity to the own target, MSE
-The checkpoint with the best val recall@1 is kept as best.pt.
+The checkpoint with the lowest val loss (val MSE) is kept as best.pt; the weights of the latest epoch
+are always kept as last.pt.
 
 Output (one folder per run, default data/models/<run-name>/):
     config.json   all arguments + data/model metadata
     log.jsonl     one line per epoch (train loss, val metrics, time, peak GPU memory)
-    best.pt       model weights + metadata of the best epoch (val recall@1), used by embed_lidar.py
+    best.pt       model weights + metadata of the best epoch (lowest val loss), used by embed_lidar.py
+    last.pt       latest epoch (overwritten every epoch): weights + metadata + optimizer state + best-so-far,
+                  everything --resume needs
+
+--resume: continues an interrupted run from its last.pt (same --run-name). The training settings (teacher,
+rot-copies, batch size, learning rates, weight decay, seed, limits, data paths) are taken from the run's config.json,
+so the run stays consistent; --epochs is the TOTAL number of epochs (30 = until epoch 29). A crash inside an epoch
+repeats that epoch. Not restored: the random state (the continued epochs use seed + start epoch), so a resumed run
+is not bit-identical to an uninterrupted one.
 
 Hyperparameter defaults are starting values, not tuned.
 
@@ -40,6 +49,8 @@ Usage:
     python pipeline/03_finetune/train.py --run-name dl_v2_openclip --teacher openclip_vith14 --epochs 15 --batch-size 16 --workers 8
     python pipeline/03_finetune/train.py --run-name plain --rot-copies 1 --batch-size 16 --workers 8
     python pipeline/03_finetune/train.py --run-name rot4  --rot-copies 4 --batch-size 16 --workers 8
+    # continue after an interruption (or train further: raise --epochs)
+    python pipeline/03_finetune/train.py --run-name rot4 --resume --epochs 15
 """
 
 import argparse
@@ -61,6 +72,9 @@ from openshape_loader import BACKBONE_DIM, OPENSHAPE_DIR, OPENSHAPE_MODEL, build
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = ROOT / "data" / "models"
+# settings that define a run; with --resume they are taken from the run's config.json
+RESUME_KEYS = ["teacher", "rot_copies", "batch_size", "lr", "head_lr", "weight_decay", "seed",
+               "limit_train", "limit_val", "emb", "points_dir"]
 
 
 def loss_fn(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -121,7 +135,9 @@ def main() -> None:
                     help=f"CLIP model whose DOP embeddings are the targets (default {DEFAULT_TEACHER})")
     ap.add_argument("--rot-copies", type=int, default=1, choices=[1, 4],
                     help="1 = plain training, 4 = every train patch also turned by 90 / 180 / 270 degrees")
-    ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--epochs", type=int, default=30, help="total number of epochs (with --resume: up to this epoch)")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue the run --run-name from its last.pt (settings come from its config.json)")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=2e-5, help="learning rate of the pretrained backbone")
     ap.add_argument("--head-lr", type=float, default=1e-4, help="learning rate of the new head")
@@ -135,21 +151,41 @@ def main() -> None:
     ap.add_argument("--emb", default=None, help="DOP embedding file (default: the file of --teacher)")
     ap.add_argument("--openshape-dir", default=str(OPENSHAPE_DIR))
     args = ap.parse_args()
+
+    run_name = args.run_name or datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = Path(args.out_dir) / run_name
+    resume_ckpt, old_config = None, None
+    if args.resume:
+        if not args.run_name:
+            sys.exit("--resume needs --run-name")
+        if not (run_dir / "last.pt").exists() or not (run_dir / "config.json").exists():
+            sys.exit(f"nothing to resume in {run_dir} (needs last.pt and config.json; runs from before last.pt "
+                     "existed cannot be resumed)")
+        old_config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        for k in RESUME_KEYS:
+            if getattr(args, k) != old_config["args"][k]:
+                if getattr(args, k) is not None:  # None = not given on the command line (emb), nothing to report
+                    print(f"resume: {k} = {old_config['args'][k]!r} from config.json (command line: {getattr(args, k)!r})")
+                setattr(args, k, old_config["args"][k])
+        # full unpickling is fine here: last.pt is our own file
+        resume_ckpt = torch.load(run_dir / "last.pt", map_location="cpu", weights_only=False)
+        if "opt" not in resume_ckpt:
+            sys.exit(f"{run_dir / 'last.pt'} has no optimizer state, cannot resume")
+    # never overwrite the checkpoints of an earlier run by accident
+    elif (run_dir / "best.pt").exists() or (run_dir / "last.pt").exists():
+        sys.exit(f"{run_dir} already has a checkpoint; use another --run-name (or --resume to continue it)")
     args.emb = args.emb or str(teacher_file(args.teacher))  # store the path actually used in config.json
+    start_epoch = resume_ckpt["epoch"] + 1 if resume_ckpt else 0
+    if start_epoch >= args.epochs:
+        sys.exit(f"run already has {start_epoch} epochs, --epochs {args.epochs} gives nothing to do (raise --epochs)")
 
     # reproducibility: fixed seeds for model init, shuffling and point sampling
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
+    torch.manual_seed(args.seed + start_epoch)
+    np.random.seed(args.seed + start_epoch)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # mixed precision (bfloat16) where the GPU supports it: less memory, faster. Otherwise plain float32.
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else None
-
-    run_name = args.run_name or datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = Path(args.out_dir) / run_name
-    # never overwrite the checkpoints of an earlier run by accident
-    if (run_dir / "best.pt").exists():
-        sys.exit(f"{run_dir} already has a checkpoint; use another --run-name")
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # data: train for learning, val for model selection. The test split is never loaded here (CLAUDE.md rule 3).
@@ -183,6 +219,17 @@ def main() -> None:
     if steps_per_epoch == 0:
         sys.exit("fewer train patches than one batch")
     n_params = sum(p.numel() for p in model.parameters())
+    best = {"val_mse": float("inf"), "epoch": None}
+    if resume_ckpt:
+        model.load_state_dict(resume_ckpt["model"])
+        opt.load_state_dict(resume_ckpt["opt"])  # moment estimates of AdamW, moved to the device of the parameters
+        best = resume_ckpt["best"]
+        # log.jsonl may hold an epoch whose last.pt was not written (crash in between): that epoch is repeated
+        lines = (run_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()
+        keep = [ln for ln in lines if ln.strip() and json.loads(ln)["epoch"] < start_epoch]
+        (run_dir / "log.jsonl").write_text("".join(ln + "\n" for ln in keep), encoding="utf-8")
+        print(f"resuming {run_name} from epoch {start_epoch} (best so far: val loss {best['val_mse']:.4f}, "
+              f"epoch {best['epoch']})")
 
     # metadata stored in best.pt and read by embed_lidar.py (CLAUDE.md rule 4): embeddings must be computed
     # with exactly the input settings and CLIP model the checkpoint was trained with (rule 1)
@@ -201,12 +248,17 @@ def main() -> None:
     }
     config = {"args": vars(args), "meta": meta, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "torch": torch.__version__, "device": torch.cuda.get_device_name() if pin else "cpu"}
+    if old_config:  # keep the original config, only record the resume and the new total number of epochs
+        config = old_config
+        config["args"]["epochs"] = args.epochs
+        config.setdefault("resumed", []).append(
+            {"from_epoch": start_epoch, "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             "device": torch.cuda.get_device_name() if pin else "cpu"})
     (run_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     print(f"device {config['device']}, amp {meta['amp']}, {n_params / 1e6:.1f} M parameters, "
           f"{steps_per_epoch} steps per epoch, run folder {run_dir}")
 
-    best = {"val_r1": -1.0, "epoch": None}
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
         train_ds.set_epoch(epoch)  # draw new random points per patch (a different "view" every epoch)
         # DataLoader is created per epoch so that the workers see the new epoch number; the generator makes
         # the shuffling reproducible from (seed, epoch)
@@ -250,14 +302,19 @@ def main() -> None:
               f"r@10 {val['val_r10']:.3f} median rank {val['val_median_rank']}/{val['val_n']} "
               f"| {t_train / 60:.1f} + {rec['val_seconds'] / 60:.1f} min", flush=True)
 
-        # model selection: best.pt = epoch with the highest val matching recall@1 (not necessarily the lowest
-        # loss or the last epoch); embed_lidar.py uses best.pt
-        if val["val_r1"] > best["val_r1"]:
-            best = {"val_r1": val["val_r1"], "epoch": epoch}
-            save(run_dir / "best.pt", {"model": model.state_dict(), "meta": meta, "epoch": epoch, "val": val})
+        # model selection: best.pt = epoch with the lowest val loss (smooth, what is optimised; the recall values
+        # are logged but too noisy to select on). last.pt = latest epoch, so it can be compared with best.pt later.
+        # embed_lidar.py uses best.pt
+        ckpt = {"model": model.state_dict(), "meta": meta, "epoch": epoch, "val": val}
+        if val["val_mse"] < best["val_mse"]:
+            best = {"val_mse": val["val_mse"], "epoch": epoch}
+            save(run_dir / "best.pt", ckpt)
             print(f"  new best -> {run_dir / 'best.pt'}")
+        # last.pt additionally holds the optimizer state and best-so-far (for --resume). It is written after
+        # best.pt, so a crash in between never leaves last.pt claiming a best.pt that was not saved.
+        save(run_dir / "last.pt", {**ckpt, "opt": opt.state_dict(), "best": best})
 
-    print(f"done. best val r@1 {best['val_r1']:.4f} in epoch {best['epoch']} -> {run_dir / 'best.pt'}")
+    print(f"done. best val loss {best['val_mse']:.4f} in epoch {best['epoch']} -> {run_dir / 'best.pt'}")
 
 
 if __name__ == "__main__":

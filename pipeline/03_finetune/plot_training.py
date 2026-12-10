@@ -3,9 +3,9 @@
 Panels:
   1. loss: train MSE (dashed) vs. val MSE (solid). The dotted line is the mean-vector reference
      (a model that always predicts the average target), see CLAUDE.md.
-  2. val matching recall@1 and @10 (log axis) with the chance level; recall@1 is the model-selection metric
+  2. val matching recall@1 and @10 (log axis) with the chance level; val loss is the model-selection metric
   3. val cosine similarity of each prediction to its own DOP vector
-A star marks the best epoch of each run (highest val recall@1 = the epoch saved as best.pt).
+A star marks the best epoch of each run (lowest val loss = the epoch saved as best.pt).
 
 Loss and recall of runs with different teachers are NOT directly comparable (different target spaces).
 
@@ -57,7 +57,7 @@ def main():
     for i, (run, log) in enumerate(logs.items()):
         c = colors[i % len(colors)]
         ep = [r["epoch"] + 1 for r in log]  # 1-based for display
-        b = max(range(len(log)), key=lambda k: log[k]["val_r1"])
+        b = max(range(len(log)), key=lambda k: -log[k]["val_mse"])
         star = dict(marker="*", ms=14, ls="none", color=c, mec="black", zorder=5)
 
         a_loss.plot(ep, [r["train_mse"] for r in log], "--", color=c, label=f"{run} train")
@@ -95,7 +95,7 @@ def main():
         ax.set_xlabel("epoch")
         ax.grid(alpha=0.3)
         ax.legend(fontsize=8)
-    fig.suptitle("Fine-tuning runs: " + ", ".join(logs) + "   (star = best epoch by val recall@1)")
+    fig.suptitle("Fine-tuning runs: " + ", ".join(logs) + "   (star = best epoch by val loss)")
     fig.tight_layout()
 
     out = args.out or ROOT / "docs" / "figures" / f"training_{'_'.join(logs)}.png"

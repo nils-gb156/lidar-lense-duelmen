@@ -11,8 +11,13 @@ missing, so the labels are a LOWER BOUND of the true positives.
 Check the flight dates first (LiDAR: 2024-03-09 to 03-17 and 2024-12-01; exact DOP 2024
 flight dates: dop_meta.zip, open) and pass --date AFTER them.
 
-Relevance rules (per class, see CLASSES; the thresholds are proposals, not verified):
-    "area": polygon features, relevant if they cover at least `frac` of the patch
+Which classes: the ones listed in pipeline/05_evaluate/eval_classes.json (single source of truth, also
+read by evaluate_osm.py). Only the raw queries they need are downloaded. To add or remove a class, edit
+that file (and CLASSES here for a new class).
+
+Relevance rules (per class, see CLASSES):
+    "area": polygon features, relevant if they cover at least AREA_FRAC (15 %, the same for every
+            area class, not verified against anything) of the 2,500 m2 patch
     "hit":  any feature (point, line, polygon) intersects the patch
 
 The raw OSM download is cached per query in data/osm/<date>/raw_<query>.parquet and reused;
@@ -33,6 +38,8 @@ Status per class (thresholds are options): positives in val or test
 Usage:
     python pipeline/05_evaluate/make_osm_labels.py --date 2024-12-31T00:00:00Z
     python pipeline/05_evaluate/make_osm_labels.py --date 2024-12-31T00:00:00Z --refetch-only natural building
+    # after adding stream/bus_stop/playground (old raw files lack them):
+    python pipeline/05_evaluate/make_osm_labels.py --date 2024-12-31T00:00:00Z --refetch-only waterway highway leisure
 
 Current OSM instead of the snapshot: natural=water and building=house (CURRENT_PARTS) are taken
 from today's OSM, because the historical query for them runs out of memory on the public
@@ -78,13 +85,14 @@ RAW = {
     "junction": {"junction": "roundabout"},
     "landuse": {"landuse": ["cemetery", "allotments", "industrial", "farmyard", "forest", "farmland"]},
     "natural": {"natural": ["water", "wood", "tree_row"]},
-    "waterway": {"waterway": ["river", "canal"]},
+    "waterway": {"waterway": ["river", "stream"]},
     "railway": {"railway": "rail"},
-    "highway": {"highway": ["motorway", "trunk"]},
-    "power": {"power": ["plant", "generator"]},
+    "highway": {"highway": ["motorway", "trunk", "bus_stop"]},
+    "power": {"power": ["plant", "generator", "tower"]},
     "building": {"building": ["apartments", "industrial", "warehouse", "house", "detached",
                                "semidetached_house", "terrace"]},
     "bridge": {"bridge": True},
+    "leisure": {"leisure": "playground"},
 }
 # Tags that certainly occur in Duelmen: an empty answer for them is a server problem, not "no features".
 # (Found on 2026-12-11: natural=water and building=house came back empty and were silently accepted.)
@@ -95,9 +103,15 @@ GRID_PARTS = {("building", "house")}
 # runs out of memory on the public Overpass server ("Query run out of memory using about 2048 MB of
 # RAM", checked 2026-12-11 for natural=water in overpass-turbo). Water bodies and houses change
 # slowly, but objects built after the snapshot date count as positives: state this in the report.
-CURRENT_PARTS = {("natural", "water"), ("building", "house")}
+# waterway=stream: same out-of-memory remark for the dated query (2026-12-12, 5 retries); streams
+# are long-lived, but a stream mapped after the snapshot date also counts as a positive.
+# power=tower: same out-of-memory remark for the dated query (2026-12-12, 4 retries). Pylons stand for
+# decades, but a pylon built after the snapshot date also counts as a positive.
+CURRENT_PARTS = {("natural", "water"), ("building", "house"), ("waterway", "stream"), ("power", "tower")}
 # classes with a part from current OSM, for the "source" column of counts.csv
-CURRENT_CLASSES = {"water": "current OSM", "house_area": "mixed (building=house: current OSM)"}
+CURRENT_CLASSES = {"water": "current OSM", "house_area": "mixed (building=house: current OSM)",
+                   "stream_river": "mixed (waterway=stream: current OSM)",
+                   "power_pylon": "current OSM"}
 
 
 def s(d: pd.DataFrame, col: str) -> pd.Series:
@@ -111,47 +125,74 @@ def is_poly(d: gpd.GeoDataFrame) -> pd.Series:
     return d.geom_type.isin(["Polygon", "MultiPolygon"])
 
 
-# Each class: raw query, filter (mask over the raw features), kind, frac (only for "area").
-# Thresholds are proposals. Class definitions are the part to adjust.
+# One threshold for every area class: a patch is relevant if the OSM polygons cover at least this
+# share of it (15 % of 2,500 m2 = 375 m2, "the object is clearly visible in the patch"). The same value
+# for all classes on purpose: no per-class tuning. Decided 2026-12-11 after looking at the val top-10
+# of dl_v3 (before: 30-70 % depending on the class, which labelled the edge patches of a pitch or a
+# cemetery as not relevant). It applies to all variants; val numbers before and after are not
+# comparable. Line and point classes ("hit") need no threshold: any intersection counts.
+AREA_FRAC = 0.15
+# Decision 2026-12-11 (user): every class is labelled by any intersection of an OSM feature with the
+# patch ("hit"); the 15 % area rule (kind="area") is switched off. Set False to restore it.
+ANY_INTERSECTION = True
+
+# Each class: raw query, filter (mask over the raw features), kind ("area" or "hit"), frac (AREA_FRAC
+# for "area"). Class definitions are the part to adjust.
 CLASSES = {
     # flat classes, well mapped
-    "solar_park": dict(raw="power", kind="area", frac=0.3,
+    "solar_park": dict(raw="power", kind="area", frac=AREA_FRAC,
                        filt=lambda d: ((s(d, "plant:source") == "solar") | (s(d, "generator:source") == "solar"))
                        & is_poly(d) & (d.area >= 2000)),
+    "wind_turbine": dict(raw="power", kind="hit", frac=None,
+                         filt=lambda d: s(d, "generator:source") == "wind"),
+    "power_pylon": dict(raw="power", kind="hit", frac=None, filt=lambda d: s(d, "power") == "tower"),
     "roundabout": dict(raw="junction", kind="hit", frac=None,
                        filt=lambda d: s(d, "junction") == "roundabout"),
-    "parking_lot": dict(raw="parking", kind="area", frac=0.3,
+    "parking_lot": dict(raw="parking", kind="area", frac=AREA_FRAC,
                         filt=lambda d: (s(d, "amenity") == "parking") & (s(d, "parking") != "underground")),
-    "football_pitch": dict(raw="pitch", kind="area", frac=0.3,
+    "football_pitch": dict(raw="pitch", kind="area", frac=AREA_FRAC,
                            filt=lambda d: s(d, "sport").str.contains("soccer")),
-    "tennis_courts": dict(raw="pitch", kind="area", frac=0.1,
+    # small objects (one tennis court is about 260 m2, a playground a few hundred): "hit", because they
+    # could never reach AREA_FRAC of a patch
+    "tennis_courts": dict(raw="pitch", kind="hit", frac=None,
                           filt=lambda d: s(d, "sport").str.contains("tennis")),
-    "cemetery": dict(raw="landuse", kind="area", frac=0.5, filt=lambda d: s(d, "landuse") == "cemetery"),
-    "allotments": dict(raw="landuse", kind="area", frac=0.5, filt=lambda d: s(d, "landuse") == "allotments"),
-    "water": dict(raw="natural", kind="area", frac=0.3, filt=lambda d: s(d, "natural") == "water"),
-    "river_canal": dict(raw="waterway", kind="hit", frac=None,
-                        filt=lambda d: s(d, "waterway").isin(["river", "canal"])),
+    "playground": dict(raw="leisure", kind="hit", frac=None, filt=lambda d: s(d, "leisure") == "playground"),
+    "bus_stop": dict(raw="highway", kind="hit", frac=None, filt=lambda d: s(d, "highway") == "bus_stop"),
+    "cemetery": dict(raw="landuse", kind="area", frac=AREA_FRAC, filt=lambda d: s(d, "landuse") == "cemetery"),
+    "allotments": dict(raw="landuse", kind="area", frac=AREA_FRAC, filt=lambda d: s(d, "landuse") == "allotments"),
+    "water": dict(raw="natural", kind="area", frac=AREA_FRAC, filt=lambda d: s(d, "natural") == "water"),
+    # stream (Bach) and river (Fluss); canals are not included. Many streams are narrow or under trees
+    # and may not be visible in the DOP: check the top-10 pictures
+    "stream_river": dict(raw="waterway", kind="hit", frac=None,
+                         filt=lambda d: s(d, "waterway").isin(["river", "stream"])),
     "railway": dict(raw="railway", kind="hit", frac=None, filt=lambda d: s(d, "railway") == "rail"),
     "motorway": dict(raw="highway", kind="hit", frac=None,
                      filt=lambda d: s(d, "highway").isin(["motorway", "trunk"])),
-    "industrial_area": dict(raw="landuse", kind="area", frac=0.5, filt=lambda d: s(d, "landuse") == "industrial"),
-    "farmyard": dict(raw="landuse", kind="area", frac=0.3, filt=lambda d: s(d, "landuse") == "farmyard"),
+    "industrial_area": dict(raw="landuse", kind="area", frac=AREA_FRAC, filt=lambda d: s(d, "landuse") == "industrial"),
+    "farmyard": dict(raw="landuse", kind="area", frac=AREA_FRAC, filt=lambda d: s(d, "landuse") == "farmyard"),
     # classes where 3D information should help
-    "apartments": dict(raw="building", kind="area", frac=0.1, filt=lambda d: s(d, "building") == "apartments"),
-    "industrial_hall": dict(raw="building", kind="area", frac=0.1,
+    "apartments": dict(raw="building", kind="area", frac=AREA_FRAC, filt=lambda d: s(d, "building") == "apartments"),
+    "industrial_hall": dict(raw="building", kind="area", frac=AREA_FRAC,
                             filt=lambda d: s(d, "building").isin(["industrial", "warehouse"])),
-    "house_area": dict(raw="building", kind="area", frac=0.2,
+    "house_area": dict(raw="building", kind="area", frac=AREA_FRAC,
                        filt=lambda d: s(d, "building").isin(["house", "detached", "semidetached_house", "terrace"])),
     "bridge": dict(raw="bridge", kind="hit", frac=None,
                    filt=lambda d: (s(d, "bridge") != "") & (s(d, "bridge") != "no")),
     "tree_row": dict(raw="natural", kind="hit", frac=None, filt=lambda d: s(d, "natural") == "tree_row"),
     # sanity checks
-    "forest": dict(raw="landuse", kind="area", frac=0.7,
+    "forest": dict(raw="landuse", kind="area", frac=AREA_FRAC,
                    filt=lambda d: (s(d, "landuse") == "forest") | (s(d, "natural") == "wood")),
-    "farmland": dict(raw="landuse", kind="area", frac=0.7, filt=lambda d: s(d, "landuse") == "farmland"),
+    "farmland": dict(raw="landuse", kind="area", frac=AREA_FRAC, filt=lambda d: s(d, "landuse") == "farmland"),
 }
 # "forest" uses natural=wood from the "natural" query as well, so it needs both downloads
 EXTRA_RAW = {"forest": ["natural"]}
+# Tag that must occur in the raw file of the class (else the raw file is probably an old download made
+# before the class existed: --refetch-only <query>)
+REQUIRE = {"stream_river": ("waterway", "stream"), "bus_stop": ("highway", "bus_stop"),
+           "playground": ("leisure", "playground"), "power_pylon": ("power", "tower")}
+# The classes that are labelled are the ones in this file (single source of truth, also used by
+# evaluate_osm.py); the other entries of CLASSES are kept but not computed
+CLASSES_JSON = ROOT / "pipeline" / "05_evaluate" / "eval_classes.json"
 
 
 @lru_cache(maxsize=1)
@@ -381,31 +422,53 @@ def main() -> None:
     if "split" not in patches.columns or patches["split"].isna().any():
         sys.exit("patch index has no complete split column, run make_split.py first")
 
+    cfg = json.loads(CLASSES_JSON.read_text(encoding="utf-8"))
+    active = [c["class"] for c in cfg["classes"]]
+    unknown = [a for a in active if a not in CLASSES]
+    if unknown:
+        sys.exit(f"{CLASSES_JSON.name}: classes {unknown} are not defined in CLASSES, known: {sorted(CLASSES)}")
+
     out_dir = OUT_ROOT / args.date[:10]
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "meta.json").write_text(json.dumps({
         "snapshot_date": args.date, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source": "Overpass API via osmnx", "endpoint": args.endpoint or "osmnx default",
         "current_osm_parts": [f"{k}={v}" for k, v in sorted(CURRENT_PARTS)],
-        "classes": list(CLASSES)}, indent=2))
+        "area_frac": None if ANY_INTERSECTION else AREA_FRAC,
+        "any_intersection": ANY_INTERSECTION,
+        "classes": active}, indent=2))
 
     # downloads (one per query, reused by several classes)
-    needed = sorted({c["raw"] for c in CLASSES.values()} | {r for v in EXTRA_RAW.values() for r in v})
+    needed = sorted({CLASSES[a]["raw"] for a in active} | {r for a in active for r in EXTRA_RAW.get(a, [])})
     bad = [n for n in args.refetch_only if n not in RAW]
     if bad:
         sys.exit(f"--refetch-only: unknown queries {bad}, choose from {sorted(RAW)}")
     raw = {n: fetch(n, args.date, out_dir, args.refetch or n in args.refetch_only, args.endpoint,
                     args.retries, args.cell_m, args.allow_empty) for n in needed}
 
+    # a class whose key tag is missing in its raw file: the file is from before the class existed
+    for name in active:
+        if name in REQUIRE:
+            key, val = REQUIRE[name]
+            raw_name = CLASSES[name]["raw"]
+            if not (s(raw[raw_name], key) == val).any():
+                msg = (f"class {name}: no {key}={val} in raw_{raw_name}.parquet. Old download? run again with "
+                       f"--refetch-only {raw_name}")
+                if args.allow_empty:
+                    print("WARNING: " + msg)
+                else:
+                    sys.exit(msg + " (--allow-empty accepts it)")
+
     labels = patches[["patch_id", "tile", "split"]].copy()
     counts = []
-    for name, c in CLASSES.items():
+    for name in active:
+        c = CLASSES[name]
         feats = raw[c["raw"]]
         if name in EXTRA_RAW:  # forest = landuse=forest OR natural=wood
             feats = pd.concat([feats] + [raw[r] for r in EXTRA_RAW[name]], ignore_index=True)
             feats = gpd.GeoDataFrame(feats, geometry="geometry", crs=CRS)
         feats = feats[c["filt"](feats)] if not feats.empty else feats
-        labels[f"q_{name}"] = label(patches, feats, c["kind"], c["frac"])
+        labels[f"q_{name}"] = label(patches, feats, "hit" if ANY_INTERSECTION else c["kind"], c["frac"])
         row = {"class": name, "n_osm_features": len(feats),
                "source": CURRENT_CLASSES.get(name, f"snapshot {args.date[:10]}")}
         for sp in SPLITS:

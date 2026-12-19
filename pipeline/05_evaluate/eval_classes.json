@@ -1,0 +1,62 @@
+{
+ "_comment": "Fixed list of evaluation classes (the 14 classes that are evaluated automatically with OSM) in this order: area classes, line classes, point classes. query = text phrase, decided 2026-12-11 BEFORE looking at any result for the new classes; do not tune the phrases on val. Prompt template as in compare_backbones.py. This file is read by make_osm_labels.py (which classes are labelled) and evaluate_osm.py (which classes are evaluated). Ground truth: data/osm/<date>/labels.parquet, column q_<class>. The metric per class (P@10, or R-precision and AP only, or DROP) follows from the positives per split.",
+ "prompt_template": "an aerial photo of {}",
+ "classes": [
+  {
+   "class": "water",
+   "query": "lake"
+  },
+  {
+   "class": "cemetery",
+   "query": "cemetery"
+  },
+  {
+   "class": "industrial_area",
+   "query": "industrial area"
+  },
+  {
+   "class": "football_pitch",
+   "query": "football field"
+  },
+  {
+   "class": "tennis_courts",
+   "query": "tennis courts"
+  },
+  {
+   "class": "playground",
+   "query": "playground"
+  },
+  {
+   "class": "stream_river",
+   "query": "brook"
+  },
+  {
+   "class": "railway",
+   "query": "railway tracks"
+  },
+  {
+   "class": "motorway",
+   "query": "motorway"
+  },
+  {
+   "class": "roundabout",
+   "query": "roundabout"
+  },
+  {
+   "class": "bridge",
+   "query": "bridge"
+  },
+  {
+   "class": "bus_stop",
+   "query": "bus stop"
+  },
+  {
+   "class": "wind_turbine",
+   "query": "wind turbine"
+  },
+  {
+   "class": "power_pylon",
+   "query": "power pylon"
+  }
+ ]
+}

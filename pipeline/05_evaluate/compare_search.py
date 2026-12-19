@@ -27,8 +27,8 @@ Input:  data/embeddings/lidar_embeddings_<run>_<split>.npz (+ .meta.json)   from
 Output: data/evaluation/<run>_<split>/<nn>_<query>.png, scoring.csv, metrics.json (, blind_key.json)
 
 Usage:
-    python pipeline/05_evaluate/compare_search.py                      # dl_v1, val
-    python pipeline/05_evaluate/compare_search.py --run dl_v1 --split val --blind
+    python pipeline/05_evaluate/compare_search.py --blind              # dl_v3, val, the 10 queries in QUERIES
+    python pipeline/05_evaluate/compare_search.py --run dl_v3 --split val --blind
     python pipeline/05_evaluate/compare_search.py --queries "solar park" "church"
     python pipeline/05_evaluate/compare_search.py --summarize
 """
@@ -55,6 +55,14 @@ from dataset import TEACHERS, teacher_file  # noqa: E402
 EMB_DIR = ROOT / "data" / "embeddings"
 EVAL_DIR = ROOT / "data" / "evaluation"
 TOP_K = 10
+# Fixed list of the manual queries (decided 2026-12-12 before looking at any result; classes that are
+# not in OSM, the OSM classes are in eval_classes.json). Do not change after the first scoring: adding a
+# query later needs --force, which overwrites scoring.csv and the ratings in it.
+QUERIES = [
+    "farm with silos", "building near lake", "tree row at street",      # complex queries
+    "solar panels on roof", "greenhouse", "construction site", "car park with trees",
+    "large warehouse", "church", "sand pit",
+]
 VARIANTS = ("DOP", "LiDAR", "DOP + LiDAR")
 
 
@@ -115,14 +123,38 @@ def summarize(out_dir: Path) -> None:
     table.to_csv(out_dir / "precision_at_10.csv", sep=";")
     print(f"\nsaved {out_dir / 'precision_at_10.csv'}")
 
+    # Pool: R = patches rated 1 in any of the three rows of a query (a lower bound of the real number of
+    # positives in the split). R < 10 caps P@10 at R/10, so R-prec = P@min(R, 10) is given as well.
+    rated = rated.assign(rank=pd.to_numeric(rated["rank"], errors="coerce"))
+    rows = []
+    for q in table.index:
+        sub = rated[rated["query"] == q]
+        R = int(sub.loc[sub["correct"] == 1, "patch_id"].nunique())
+        row = {"query": q, "R_pool": R,
+               "status": "no positive found" if R == 0 else ("P@10 capped (R < 10)" if R < TOP_K else "ok")}
+        for v in table.columns:
+            sv = sub[sub["variant"] == v]
+            row[f"P@10 {v}"] = round(float(table.loc[q, v]), 3)
+            k = min(R, TOP_K)
+            row[f"R-prec {v}"] = round(float(sv[sv["rank"] <= k]["correct"].mean()), 3) if k > 0 else float("nan")
+        rows.append(row)
+    summ = pd.DataFrame(rows)
+    print("\npool positives R per query (patches rated 1 in any row; lower bound) and R-prec = P@min(R,10):\n")
+    print(summ.to_string(index=False))
+    full = summ[summ["R_pool"] > 0]
+    print("\nmean R-prec over queries with R > 0:")
+    print(full[[c for c in summ.columns if c.startswith("R-prec")]].mean().round(3).to_string())
+    summ.to_csv(out_dir / "manual_summary.csv", sep=";", index=False)
+    print(f"\nsaved {out_dir / 'manual_summary.csv'}")
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--run", default="dl_v1")
+    ap.add_argument("--run", default="dl_v3")
     ap.add_argument("--split", default="val", choices=["val", "test"])
     ap.add_argument("--lidar", default=None, help="LiDAR embeddings (default: lidar_embeddings_<run>_<split>.npz)")
     ap.add_argument("--dop", default=None, help="DOP embeddings (default: those of the LiDAR file's teacher)")
-    ap.add_argument("--queries", nargs="+", default=cb.QUERIES, help="default: the list in compare_backbones.py")
+    ap.add_argument("--queries", nargs="+", default=QUERIES, help="default: QUERIES in this file (10 manual queries)")
     ap.add_argument("--blind", action="store_true", help="rows A/B/C in random order per query")
     ap.add_argument("--force", action="store_true", help="overwrite an existing scoring.csv")
     ap.add_argument("--summarize", action="store_true", help="only compute precision@10 from scoring.csv")

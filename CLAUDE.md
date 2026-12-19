@@ -31,7 +31,7 @@ pipeline/          Python pipeline (numbered steps)
   02_preprocess/   patch grid (make_patch_grid.py), DOP crops (extract_dop_patches.py), geographic split (make_split.py), LAZ analysis (analyse_laz.py), HAG + point arrays (make_patch_points.py)
   03_finetune/     encoder training: PyTorch dataset (dataset.py), OpenShape loading glue (openshape_loader.py), fine-tuning (train.py, `--rot-copies 1|4`); runs in data/models/<run>/
   04_embed/        CLIP DOP embeddings per backbone, backbone comparison, DOP search, LiDAR embeddings (embed_lidar.py)
-  05_evaluate/     text search DOP vs. LiDAR vs. combined, scoring sheet and precision@10 (compare_search.py)
+  05_evaluate/     text search DOP vs. LiDAR vs. combined: OSM ground truth (make_osm_labels.py, eval_classes.json, evaluate_osm.py, plot_osm_top10.py) and manual queries with scoring sheet (compare_search.py)
 backend/           FastAPI search API – not started
 webapp/            Open Pioneer Trails app (React, OpenLayers) – not started
 data/              all data (NOT in git)
@@ -49,7 +49,8 @@ docs/              plan, results, literature notes, figures
 | `data/processed/patch_points/` | point arrays per tile (`<tile>_xyz.npy` float16 x, y rel. to patch centre + HAG; `_intensity.npy`, `_class.npy`), `index.parquet` (patch_id, start, count, HAG range, split), `meta.json`; from `make_patch_points.py` |
 | `data/models/` | one folder per training run (`train.py`): `config.json`, `log.jsonl`, `best.pt` (weights + metadata, best val recall@1) |
 | `data/analysis/laz/` | LAZ analysis (#7): `tiles/*.json` cache, `tile_stats.csv`, `patch_stats.parquet`, `summary.md` |
-| `data/evaluation/` | per run and split (`<run>_<split>/`): contact sheets per query (DOP / LiDAR / DOP + LiDAR), `scoring.csv` (manual 1/0 ratings), `precision_at_10.csv`, `metrics.json` (matching recall), `blind_key.json` (with `--blind`) |
+| `data/osm/<date>/` | OSM ground truth: `raw_<query>.parquet` (Overpass downloads, EPSG:25832), `labels.parquet` (patch_id, split, `q_<class>`), `counts.csv`, `meta.json`; from `make_osm_labels.py` |
+| `data/evaluation/` | per run and split (`<run>_<split>/`): contact sheets per query (DOP / LiDAR / DOP + LiDAR), `scoring.csv` (manual 1/0 ratings), `precision_at_10.csv`, `manual_summary.csv` (R pool, P@10, R-prec), `metrics.json` (matching recall), `blind_key.json` (with `--blind`); OSM evaluation: `osm_metrics.csv`, `osm_top10.csv` (column `visual` = manual rating), `osm_summary.txt`, `osm_top10_figs/` |
 
 Verified facts about the source data:
 - Tiles: 1 km × 1 km, EPSG:25832 (UTM 32N), 229 tiles intersect the Dülmen boundary (184.7 km²), 73,898 patches of 50 m.
@@ -90,7 +91,9 @@ Verified facts about the source data:
 | Embedding storage | per backbone `.npz` + `.meta.json` now; GeoParquet + FAISS for the search index later |
 | Point cloud serving | COPC, read per patch bounding box |
 | 3D viewer | deck.gl PointCloudLayer for patches; Potree/CesiumJS optional |
-| Evaluation | manual check of the top 10 per query on the test area (no OSM ground truth); same queries for DOP baseline, LiDAR model and combination |
+| Geographic split | 500 m blocks, 70/15/15, stratified by the share of LAZ class 20 per block (`make_split.py`, seed 42): train 51,616 / val 11,057 / test 11,225 patches. Changed 2026-12 from 2 km blocks 70/10/20 (val had only fields and forests); runs on the old split are not comparable |
+| Evaluation (decision 2026-12-12) | on **val only**, the test split is not evaluated (no untouched final number; the label rule and the class list were changed after looking at val results). Three parts, same patches and same text vector for DOP, LiDAR and DOP + LiDAR: (A) OSM ground truth, 14 classes in `eval_classes.json`; (B) visual check of the OSM top-10 hits (`visual` column); (C) 10 fixed manual queries in `QUERIES` of `compare_search.py` (not blind). Metrics: P@10 (classes with at least 20 positives), R-prec = P@min(R,10) and AP for smaller classes, DROP below 5 positives; manual queries: R (pool) = patches rated correct in any row. Results in `docs/results.md` |
+| OSM ground truth | Overpass snapshot **2024-12-31** (osmnx), except `natural=water`, `waterway=stream`, `power=tower` (and `building=house`) from **current OSM**, because the dated query runs out of memory on the public server. A patch is positive if an OSM feature of the class **intersects** it (any intersection, all classes; the earlier area-share rule was dropped 2026-12-12). Labels are a lower bound. Query phrase per class: "an aerial photo of {phrase}", fixed in `eval_classes.json`, not tuned on val |
 
 ## Rules
 1. **CLIP consistency:** the CLIP text encoder used for search must be exactly the CLIP model the point cloud encoder was trained against. Never mix models; store the model name in the metadata and check it when loading.

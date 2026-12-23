@@ -5,6 +5,10 @@ aligned with the patch geometry (the 50 m patch is 500 x 500 px at 0.1 m).
 Every crop is resized to the CLIP input size and saved together with a small
 thumbnail for the web app.
 
+The area (--area, default duelmen) selects the patch index and the output folders, see
+pipeline/paths.py. The DOP tiles are shared between areas (data/raw/dop). Paths below are for duelmen,
+for another area e.g. muenster they are under data/muenster/.
+
 Input:  data/patches/patch_index.parquet   (from make_patch_grid.py)
         data/raw/dop/*.jp2                  (bands R, G, B, NIR; NIR is dropped)
 Output: data/patches/images/<tile>/<patch_id>.jpg   CLIP input crops
@@ -16,6 +20,7 @@ requires --force, which rewrites all files.
 
 Usage:
     python pipeline/02_preprocess/extract_dop_patches.py --limit 1   # quick test
+    python pipeline/02_preprocess/extract_dop_patches.py --area muenster --workers 3
     python pipeline/02_preprocess/extract_dop_patches.py
     python pipeline/02_preprocess/extract_dop_patches.py --size 224 --workers 3
 """
@@ -32,12 +37,8 @@ import numpy as np
 import rasterio
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parents[2]
-PATCH_INDEX = ROOT / "data" / "patches" / "patch_index.parquet"
-DOP_DIR = ROOT / "data" / "raw" / "dop"
-IMG_DIR = ROOT / "data" / "patches" / "images"
-THUMB_DIR = ROOT / "data" / "patches" / "thumbs"
-META = IMG_DIR / "meta.json"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # pipeline/ for paths.py
+from paths import add_area_argument, get_paths  # noqa: E402
 
 # allowed deviation (in pixels) between a patch edge and the DOP pixel grid
 PIXEL_TOL = 1e-6
@@ -57,8 +58,9 @@ def save_jpeg(img: Image.Image, path: Path, quality: int) -> None:
 def process_tile(job: dict) -> tuple[str, int, int, list[str]]:
     """Cut all missing patches of one DOP tile. Returns (tile, written, skipped, errors)."""
     tile = job["tile"]
-    img_dir = IMG_DIR / tile
-    thumb_dir = THUMB_DIR / tile
+    # the folders come with the job: worker processes (spawned on Windows) do not see main()'s settings
+    img_dir = Path(job["img_root"]) / tile
+    thumb_dir = Path(job["thumb_root"]) / tile
     force = job["force"]
 
     # find the patches that still need work (crop or thumbnail missing, or --force)
@@ -76,7 +78,7 @@ def process_tile(job: dict) -> tuple[str, int, int, list[str]]:
 
     errors = []
     written = 0
-    with rasterio.open(DOP_DIR / job["dop_file"]) as src:
+    with rasterio.open(Path(job["dop_dir"]) / job["dop_file"]) as src:
         if src.count < 3:
             return tile, 0, skipped, [f"{job['dop_file']}: only {src.count} band(s)"]
         # decode the JPEG2000 once per tile (10,000 x 10,000 px x 3 bands = ~300 MB), then slice in memory
@@ -113,6 +115,7 @@ def process_tile(job: dict) -> tuple[str, int, int, list[str]]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_area_argument(ap)
     ap.add_argument("--size", type=int, default=224, help="crop size in px = CLIP input size (default 224)")
     ap.add_argument("--thumb-size", type=int, default=128, help="thumbnail size in px (default 128)")
     ap.add_argument("--quality", type=int, default=95, help="JPEG quality (default 95)")
@@ -120,6 +123,11 @@ def main() -> None:
     ap.add_argument("--limit", type=int, help="only process the first N tiles")
     ap.add_argument("--force", action="store_true", help="rewrite existing files")
     args = ap.parse_args()
+
+    P = get_paths(args.area)
+    PATCH_INDEX, DOP_DIR, IMG_DIR, THUMB_DIR = P.patch_index, P.dop_dir, P.images_dir, P.thumbs_dir
+    META = IMG_DIR / "meta.json"
+    print(f"area: {args.area}, patch index: {PATCH_INDEX.relative_to(P.root)}, crops: {IMG_DIR.relative_to(P.root)}")
 
     if not PATCH_INDEX.exists():
         sys.exit(f"{PATCH_INDEX} not found, run make_patch_grid.py first")
@@ -150,6 +158,9 @@ def main() -> None:
             {
                 "tile": tile,
                 "dop_file": dop_file,
+                "dop_dir": str(DOP_DIR),
+                "img_root": str(IMG_DIR),
+                "thumb_root": str(THUMB_DIR),
                 # only the bounds (minx, miny, maxx, maxy) are sent to the worker, not whole geometries
                 "patches": [(pid, geom.bounds) for pid, geom in zip(group["patch_id"], group.geometry)],
                 "size": args.size,

@@ -3,6 +3,10 @@
 Encodes every crop in data/patches/images/ with the frozen image encoder of one
 backbone and stores the L2-normalised embeddings in the order of patch_index.parquet.
 
+The area (--area, default duelmen, same option in every per-backbone script) selects the patch index,
+crops and output folder, see pipeline/paths.py. Paths below are for duelmen; for another area, e.g.
+muenster, they are under data/muenster/ with the same file names.
+
 Input:  data/patches/patch_index.parquet
         data/patches/images/<tile>/<patch_id>.jpg
         data/patches/images/meta.json
@@ -32,19 +36,16 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset, Subset
 
-ROOT = clip_backbones.ROOT
-PATCH_INDEX = ROOT / "data" / "patches" / "patch_index.parquet"
-IMG_DIR = ROOT / "data" / "patches" / "images"
-IMG_META = IMG_DIR / "meta.json"
-OUT_DIR = ROOT / "data" / "embeddings"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # pipeline/ for paths.py
+from paths import add_area_argument, get_paths  # noqa: E402
 
 PATCH_SIZE_M = 50
 BLOCK = 4096
 
 
 class CropDataset(Dataset):
-    def __init__(self, tiles, patch_ids, preprocess):
-        self.paths = [IMG_DIR / t / f"{p}.jpg" for t, p in zip(tiles, patch_ids)]
+    def __init__(self, tiles, patch_ids, preprocess, img_dir):
+        self.paths = [Path(img_dir) / t / f"{p}.jpg" for t, p in zip(tiles, patch_ids)]
         self.preprocess = preprocess
 
     def __len__(self):
@@ -64,6 +65,7 @@ def _save_npy(path: Path, arr: np.ndarray) -> None:
 
 def run(family: str, default_variant: str, description: str) -> None:
     ap = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_area_argument(ap)
     ap.add_argument("--variant", default=default_variant, choices=clip_backbones.variants(family),
                     help=f"model variant (default {default_variant})")
     ap.add_argument("--batch-size", type=int, help="images per batch (default depends on the model size)")
@@ -71,6 +73,11 @@ def run(family: str, default_variant: str, description: str) -> None:
     ap.add_argument("--limit", type=int, help="only embed the first N patches (writes *_test files)")
     ap.add_argument("--force", action="store_true", help="overwrite existing embeddings")
     args = ap.parse_args()
+
+    P = get_paths(args.area)
+    PATCH_INDEX, IMG_DIR, OUT_DIR = P.patch_index, P.images_dir, P.embeddings_dir
+    IMG_META = IMG_DIR / "meta.json"
+    print(f"area: {args.area}, patch index: {PATCH_INDEX.relative_to(P.root)}, output: {OUT_DIR.relative_to(P.root)}")
 
     if not PATCH_INDEX.exists() or not IMG_META.exists():
         sys.exit("patch index or crops missing, run make_patch_grid.py and extract_dop_patches.py first")
@@ -116,7 +123,7 @@ def run(family: str, default_variant: str, description: str) -> None:
         batch_size = args.batch_size or clip_backbones.default_batch_size(args.variant)
         indices = [i for b in todo for i in range(*bounds[b])]
         loader = DataLoader(
-            Subset(CropDataset(patches["tile"], ids, bb.preprocess), indices),
+            Subset(CropDataset(patches["tile"], ids, bb.preprocess, IMG_DIR), indices),
             batch_size=batch_size,
             num_workers=args.workers,
             pin_memory=device == "cuda",
@@ -148,6 +155,7 @@ def run(family: str, default_variant: str, description: str) -> None:
         sys.exit(f"expected {n} embeddings, got {len(emb)}; rerun with --force")
     meta = {
         "backbone": key,
+        "area": args.area,
         "family": family,
         "variant": args.variant,
         **info,

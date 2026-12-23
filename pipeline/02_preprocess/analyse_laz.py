@@ -1,4 +1,4 @@
-"""Analyse the LAZ tiles of Duelmen: CRS, height reference, point counts, density,
+"""Analyse the LAZ tiles of a study area (default Duelmen): CRS, height reference, point counts, density,
 classes, returns and acquisition dates, per tile and per 50 m patch (issue #7).
 
 Every tile is read once completely (laspy + lazrs). The result of each tile is
@@ -15,6 +15,9 @@ GPS time: the tiles use adjusted standard GPS time (global encoding bit 0 = 1),
 i.e. GPS seconds since 1980-01-06 minus 1e9. Dates are converted to UTC with
 18 leap seconds (valid since 2017).
 
+The area (--area, default duelmen) selects tile list and folders, see pipeline/paths.py.
+Paths below are for duelmen; for another area, e.g. muenster: tiles_muenster.csv and data/muenster/...
+
 Input:  data/raw/laz/*.laz
         pipeline/01_download/tiles_duelmen.csv
         data/patches/patch_index.parquet   (to mark patches inside the boundary)
@@ -22,10 +25,14 @@ Output: data/analysis/laz/tiles/<tile_id>.json   (cache per tile)
         data/analysis/laz/tile_stats.csv
         data/analysis/laz/patch_stats.parquet
         data/analysis/laz/summary.md
-        docs/figures/laz_*.png
+        docs/figures/laz_*.png                    (docs/figures/<area>/ for other areas)
+
+If patch_index.parquet does not exist yet (area not prepared), all grid cells count as inside the
+boundary. Re-run after make_patch_grid.py: tiles come from the cache, only the tables are rebuilt.
 
 Usage:
     python pipeline/02_preprocess/analyse_laz.py
+    python pipeline/02_preprocess/analyse_laz.py --area muenster
     python pipeline/02_preprocess/analyse_laz.py --limit 5          # first 5 tiles only
     python pipeline/02_preprocess/analyse_laz.py --workers 4 --force
     python pipeline/02_preprocess/analyse_laz.py --plot-tile 32_380_5740 --plot-patch 32_380_5740_10_10
@@ -42,13 +49,24 @@ import laspy
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[2]
-TILES_CSV = ROOT / "pipeline" / "01_download" / "tiles_duelmen.csv"
-LAZ_DIR = ROOT / "data" / "raw" / "laz"
-PATCH_INDEX = ROOT / "data" / "patches" / "patch_index.parquet"
-OUT_DIR = ROOT / "data" / "analysis" / "laz"
-TILE_CACHE = OUT_DIR / "tiles"
-FIG_DIR = ROOT / "docs" / "figures"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # pipeline/ for paths.py
+from paths import DEFAULT_AREA, add_area_argument, get_paths  # noqa: E402
+
+# area-dependent paths; set_area() replaces them in main(). The tile workers do not use them
+# (analyse_tile gets everything as arguments), so spawned processes are not affected.
+AREA = DEFAULT_AREA
+TILES_CSV = LAZ_DIR = PATCH_INDEX = OUT_DIR = TILE_CACHE = FIG_DIR = Path()
+
+
+def set_area(area: str) -> None:
+    global AREA, TILES_CSV, LAZ_DIR, PATCH_INDEX, OUT_DIR, TILE_CACHE, FIG_DIR
+    P = get_paths(area)
+    AREA = area
+    TILES_CSV, LAZ_DIR, PATCH_INDEX = P.tiles_csv, P.laz_dir, P.patch_index
+    OUT_DIR, TILE_CACHE, FIG_DIR = P.analysis_dir, P.tile_cache_dir, P.figures_dir
+
+
+set_area(DEFAULT_AREA)
 
 TILE_SIZE_M = 1000
 # GPS time -> Unix time: GPS epoch (1980-01-06) in Unix seconds, minus the leap seconds GPS has
@@ -331,11 +349,11 @@ def write_summary(tile_df: pd.DataFrame, patch_df: pd.DataFrame, results: list[d
         """Distinct values of a tile column (to show at a glance that all tiles share one format / CRS)."""
         return sorted({(int(v) if isinstance(v, (int, np.integer, float)) and not pd.isna(v) else v) for v in tile_df[col].dropna()})
 
-    # patch statistics only for patches inside the Duelmen boundary (= the patches that are really used)
+    # patch statistics only for patches inside the area boundary (= the patches that are really used)
     inside = patch_df[patch_df["in_boundary"]]
     nv = inside["n_valid"]
     lines = []
-    lines.append(f"# LAZ analysis Duelmen ({n_tiles} tiles)\n")
+    lines.append(f"# LAZ analysis {AREA} ({n_tiles} tiles)\n")
     lines.append("## Format and CRS")
     lines.append(f"- LAS versions: {uniq('las_version')}, point formats: {uniq('point_format')}")
     lines.append(f"- CRS (laspy): {uniq('crs_name')}")
@@ -563,6 +581,7 @@ def plot_tile(tile_id: str, tiles: pd.DataFrame, patch_id: str | None, patch_siz
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_area_argument(ap)
     ap.add_argument("--workers", type=int, default=6, help="parallel processes (default 6, ~1.5 GB RAM each)")
     ap.add_argument("--patch-size", type=int, default=50, help="patch edge length in m (default 50)")
     ap.add_argument("--limit", type=int, default=None, help="analyse only the first N tiles")
@@ -572,6 +591,8 @@ def main() -> None:
     ap.add_argument("--plot-patch", default=None, help="patch_id inside --plot-tile to show in 3D")
     ap.add_argument("--sample", type=int, default=4096, help="points shown in the patch plot (default 4096)")
     args = ap.parse_args()
+    set_area(args.area)
+    print(f"area: {AREA}, tile list: {TILES_CSV.relative_to(get_paths(AREA).root)}, output: {OUT_DIR.relative_to(get_paths(AREA).root)}")
 
     tiles = pd.read_csv(TILES_CSV)
     # plot mode: draw one tile / patch and exit, no analysis

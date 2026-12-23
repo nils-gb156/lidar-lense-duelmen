@@ -1,4 +1,4 @@
-"""Height above ground (HAG) and point arrays for all 50 m patches (issues #10 and #12).
+"""Height above ground (HAG) and point arrays for all 50 m patches of a study area (issues #10 and #12).
 
 One pass per LAZ tile:
 1. read the whole tile and compute HAG with PDAL filters.hag_nn (ground = class 2)
@@ -21,6 +21,9 @@ float16 resolution: about 1–3 cm for x, y (|v| <= 25 m), up to 6 cm for HAG ab
 HAG at tile edges uses only ground points of the same tile (no buffer from the
 neighbour tile); with ground points every few dm this has little effect.
 
+The area (--area, default duelmen) selects tile list, patch index and output folder, see
+pipeline/paths.py. Paths below are for duelmen; for another area, e.g. muenster, they are under data/muenster/.
+
 Input:  data/raw/laz/*.laz
         data/patches/patch_index.parquet
         pipeline/01_download/tiles_duelmen.csv
@@ -28,6 +31,7 @@ Output: data/processed/patch_points/  (tile arrays, index.parquet, meta.json)
 
 Usage:
     python pipeline/02_preprocess/make_patch_points.py
+    python pipeline/02_preprocess/make_patch_points.py --area muenster --workers 3
     python pipeline/02_preprocess/make_patch_points.py --tiles 32_378_5749 32_381_5743
     python pipeline/02_preprocess/make_patch_points.py --workers 3 --limit 10
     python pipeline/02_preprocess/make_patch_points.py --force
@@ -44,11 +48,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[2]
-TILES_CSV = ROOT / "pipeline" / "01_download" / "tiles_duelmen.csv"
-LAZ_DIR = ROOT / "data" / "raw" / "laz"
-PATCH_INDEX = ROOT / "data" / "patches" / "patch_index.parquet"
-OUT_DIR = ROOT / "data" / "processed" / "patch_points"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # pipeline/ for paths.py
+from paths import add_area_argument, get_paths  # noqa: E402
 
 PATCH_SIZE = 50  # m, must match make_patch_grid.py
 TILE_SIZE = 1000  # m, NRW tile edge
@@ -58,8 +59,9 @@ DROP_CLASSES = (18, 9, 26)
 SEED = 0  # base seed of the per-tile point shuffle (reproducible)
 
 
-def tile_paths(tile_id: str) -> dict[str, Path]:
+def tile_paths(tile_id: str, out_dir: Path) -> dict[str, Path]:
     """All output files of one tile. The per-tile parquet index doubles as the 'tile is done' marker."""
+    OUT_DIR = Path(out_dir)
     return {
         "xyz": OUT_DIR / f"{tile_id}_xyz.npy",
         "intensity": OUT_DIR / f"{tile_id}_intensity.npy",
@@ -68,11 +70,12 @@ def tile_paths(tile_id: str) -> dict[str, Path]:
     }
 
 
-def process_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int, patch_ids: list[str]) -> dict:
+def process_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int, patch_ids: list[str], out_dir: str) -> dict:
     """Process one LAZ tile: HAG, filter, group by patch, write arrays and the tile index.
 
     Runs in a worker process. Returns a small stats dict for the progress log.
     patch_ids = patches of this tile that lie inside the boundary (from patch_index.parquet).
+    out_dir is passed in because worker processes (spawned on Windows) do not see main()'s --area setting.
     """
     import pdal  # imported in the worker process
 
@@ -108,7 +111,7 @@ def process_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
         c, r = (int(v) for v in pid.rsplit("_", 2)[1:])
         wanted[r * npatch + c] = True
         cell_of[r * npatch + c] = pid
-    keep = wanted[cell]  # True for points whose patch lies inside the Duelmen boundary
+    keep = wanted[cell]  # True for points whose patch lies inside the area boundary
     a, cell, col, row = a[keep], cell[keep], col[keep], row[keep]
 
     # group by patch, random order inside each patch
@@ -153,7 +156,7 @@ def process_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
         )
 
     # 5. write. Row i of the three .npy files is the same point (same order as xyz).
-    p = tile_paths(tile_id)
+    p = tile_paths(tile_id, out_dir)
     p["index"].parent.mkdir(parents=True, exist_ok=True)
     np.save(p["xyz"], xyz)
     np.save(p["intensity"], a["Intensity"].astype(np.uint16))
@@ -171,11 +174,16 @@ def process_tile(tile_id: str, laz_path: str, easting_km: int, northing_km: int,
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_area_argument(ap)
     ap.add_argument("--workers", type=int, default=3, help="parallel tiles (default 3, about 2–3 GB RAM each)")
     ap.add_argument("--tiles", nargs="+", default=None, help="only these tile ids")
     ap.add_argument("--limit", type=int, default=None, help="only the first N tiles")
     ap.add_argument("--force", action="store_true", help="recompute existing tiles")
     args = ap.parse_args()
+
+    P = get_paths(args.area)
+    TILES_CSV, LAZ_DIR, PATCH_INDEX, OUT_DIR = P.tiles_csv, P.laz_dir, P.patch_index, P.points_dir
+    print(f"area: {args.area}, patch index: {PATCH_INDEX.relative_to(P.root)}, output: {OUT_DIR.relative_to(P.root)}")
 
     tiles = pd.read_csv(TILES_CSV)
     patches = pd.read_parquet(PATCH_INDEX, columns=["patch_id", "tile", "split"])
@@ -192,13 +200,13 @@ def main() -> None:
     for t in tiles.itertuples(index=False):
         if t.tile_id not in by_tile:
             continue
-        if tile_paths(t.tile_id)["index"].exists() and not args.force:
+        if tile_paths(t.tile_id, OUT_DIR)["index"].exists() and not args.force:
             continue
         laz = LAZ_DIR / t.laz_file
         if not laz.exists():
             print(f"missing {laz.name}, skipped")
             continue
-        todo.append((t.tile_id, str(laz), int(t.easting_km), int(t.northing_km), by_tile[t.tile_id]))
+        todo.append((t.tile_id, str(laz), int(t.easting_km), int(t.northing_km), by_tile[t.tile_id], str(OUT_DIR)))
     print(f"{len(tiles)} tiles selected, {len(todo)} to process with {args.workers} workers")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -235,6 +243,7 @@ def main() -> None:
     meta = {
         "created": date.today().isoformat(),
         "script": "pipeline/02_preprocess/make_patch_points.py",
+        "area": args.area,
         "data_source": "3D-Messdaten NW (Geobasis NRW), LAZ, dl-de/zero-2-0",
         "acquisition_year": 2024,
         "crs": "EPSG:25832 + DHHN2016 (EPSG:7837)",

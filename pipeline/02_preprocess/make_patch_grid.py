@@ -1,4 +1,4 @@
-"""Build the 50 m x 50 m patch grid for Duelmen and save it as GeoParquet.
+"""Build the 50 m x 50 m patch grid of a study area (default Duelmen) and save it as GeoParquet.
 
 The grid is anchored at the lower-left corner of each 1 km tile of the NRW tile
 grid, so every patch lies completely inside exactly one tile (and one DOP tile).
@@ -9,13 +9,19 @@ The point count (n_points) is not known yet because the LAZ files are processed
 later; the column is created as null and filled by a later step. Patches with too
 few points are dropped in that step.
 
+The area (--area, default duelmen) selects tile list, boundary and output folder, see pipeline/paths.py.
+--exclude-tiles removes whole tiles from the grid (e.g. tiles whose LiDAR flight year does not match
+the DOP year); the excluded tile ids are stored in excluded_tiles.txt next to the patch index.
+
 Input:  pipeline/01_download/tiles_duelmen.csv
         data/raw/boundary/duelmen_boundary.gpkg   (EPSG:25832)
 Output: data/patches/patch_index.parquet          (EPSG:25832)
+        (for another area e.g. muenster: data/muenster/patches/patch_index.parquet)
 
 Usage:
     python pipeline/02_preprocess/make_patch_grid.py
     python pipeline/02_preprocess/make_patch_grid.py --force
+    python pipeline/02_preprocess/make_patch_grid.py --area muenster --exclude-tiles 32_399_5764 32_399_5765 32_399_5766
 """
 
 import argparse
@@ -27,11 +33,8 @@ import numpy as np
 import pandas as pd
 from shapely import box
 
-# repo root = two levels above this file (pipeline/02_preprocess/<script>)
-ROOT = Path(__file__).resolve().parents[2]
-TILES_CSV = ROOT / "pipeline" / "01_download" / "tiles_duelmen.csv"
-BOUNDARY = ROOT / "data" / "raw" / "boundary" / "duelmen_boundary.gpkg"
-OUT = ROOT / "data" / "patches" / "patch_index.parquet"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # pipeline/ for paths.py
+from paths import add_area_argument, get_paths  # noqa: E402
 
 CRS = "EPSG:25832"  # CLAUDE.md rule 5: everything stays in UTM 32N
 TILE_SIZE_M = 1000  # NRW tile grid: 1 km x 1 km
@@ -78,6 +81,7 @@ def build_grid(tiles: pd.DataFrame, patch_size: int) -> gpd.GeoDataFrame:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_area_argument(ap)
     ap.add_argument("--patch-size", type=int, default=50, help="patch edge length in m (default 50)")
     ap.add_argument(
         "--min-overlap",
@@ -85,8 +89,14 @@ def main() -> None:
         default=0.5,
         help="minimum fraction of a patch inside the boundary (default 0.5)",
     )
+    ap.add_argument("--exclude-tiles", nargs="*", default=[], metavar="TILE_ID",
+                    help="tile ids (e.g. 32_399_5764) that are left out of the grid")
     ap.add_argument("--force", action="store_true", help="overwrite an existing patch index")
     args = ap.parse_args()
+
+    P = get_paths(args.area)
+    TILES_CSV, BOUNDARY, OUT = P.tiles_csv, P.boundary, P.patch_index
+    print(f"area: {args.area}, tile list: {TILES_CSV.relative_to(P.root)}, output: {OUT.relative_to(P.root)}")
 
     # the patch index is the base of split, embeddings and results: never overwrite it by accident
     if OUT.exists() and not args.force:
@@ -94,6 +104,12 @@ def main() -> None:
         return
 
     tiles = pd.read_csv(TILES_CSV)
+    if args.exclude_tiles:
+        unknown = sorted(set(args.exclude_tiles) - set(tiles["tile_id"]))
+        if unknown:
+            sys.exit(f"--exclude-tiles: not in the tile list: {unknown}")
+        tiles = tiles[~tiles["tile_id"].isin(args.exclude_tiles)].reset_index(drop=True)
+        print(f"excluded {len(args.exclude_tiles)} tiles: {sorted(args.exclude_tiles)}")
     boundary = gpd.read_file(BOUNDARY)
     if boundary.crs is None or boundary.crs.to_epsg() != 25832:
         boundary = boundary.to_crs(CRS)
@@ -118,6 +134,11 @@ def main() -> None:
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     patches.to_parquet(OUT)
+    excluded_file = OUT.parent / "excluded_tiles.txt"
+    if args.exclude_tiles:
+        excluded_file.write_text("\n".join(sorted(args.exclude_tiles)) + "\n", encoding="utf-8")
+    elif excluded_file.exists():
+        excluded_file.unlink()  # stale list from an earlier run with exclusions
     per_tile = patches.groupby("tile").size()
     print(f"saved {OUT}")
     print(f"patches per tile: min {per_tile.min()}, max {per_tile.max()}")

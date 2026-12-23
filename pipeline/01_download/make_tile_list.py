@@ -92,6 +92,8 @@ def main() -> int:
     ap.add_argument("--boundary-out", type=Path, default=REPO / "data/raw/boundary/duelmen_boundary.gpkg")
     ap.add_argument("--dop-year", type=int, default=DOP_YEAR, help=f"DOP flight year (default {DOP_YEAR})")
     args = ap.parse_args()
+    args.out = args.out.resolve()  # relative paths would break relative_to(REPO) below
+    args.boundary_out = args.boundary_out.resolve()
 
     # 1. Boundary
     ox.settings.cache_folder = str(REPO / "data/cache/osmnx")  # keep the HTTP cache out of the repo root

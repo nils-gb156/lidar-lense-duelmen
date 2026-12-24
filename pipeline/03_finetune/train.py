@@ -282,16 +282,34 @@ def main() -> None:
         if pin:
             torch.cuda.reset_peak_memory_stats()
         t0, losses = time.time(), []
+        n_oom, n_skipped = 0, 0
         for step, batch in enumerate(train_dl):
             pts = batch["points"].to(device, non_blocking=True)
             tgt = batch["target"].to(device, non_blocking=True)
             # one training step: forward pass -> loss -> backward -> optimizer step
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                out = model(pts)
-            loss = loss_fn(out, tgt)  # MSE to the teacher vector of the patch's DOP crop
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
+            # On an 8 GB card the allocator can fragment so that the ~1 GB ball query sort fails (OOM seen in
+            # ms_v1 at steps 5621 and 1941). In that case free the cache and retry the same batch once; if it
+            # fails again the batch is skipped (counted and printed) instead of aborting the run.
+            loss = None
+            for attempt in range(2):
+                try:
+                    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                        out = model(pts)
+                    loss = loss_fn(out, tgt)  # MSE to the teacher vector of the patch's DOP crop
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    opt.step()
+                    break
+                except torch.OutOfMemoryError:
+                    out = loss = None
+                    opt.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    n_oom += 1
+                    print(f"  OOM at epoch {epoch} step {step + 1} (attempt {attempt + 1}/2, "
+                          f"{n_oom} so far), cache cleared", flush=True)
+            if loss is None:
+                n_skipped += 1
+                continue
             losses.append(loss.item())
             if pin and step % 100 == 99:
                 # hand cached but unused GPU blocks back: on an 8 GB card the cache fragments over an epoch and a
@@ -304,6 +322,8 @@ def main() -> None:
                 print(f"  epoch {epoch} step {step + 1}/{steps_per_epoch} loss {np.mean(losses[-50:]):.4f} "
                       f"| {(step + 1) * args.batch_size / (time.time() - t0):.1f} patches/s{mem}", flush=True)
         t_train = time.time() - t0
+        if n_oom:
+            print(f"epoch {epoch}: {n_oom} OOM events, {n_skipped} batches skipped", flush=True)
         gpu_mem = {"gpu_peak_allocated_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
                    "gpu_peak_reserved_gb": round(torch.cuda.max_memory_reserved() / 1e9, 2)} if pin else {}
 

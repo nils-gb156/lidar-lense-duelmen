@@ -293,6 +293,10 @@ def main() -> None:
             loss.backward()
             opt.step()
             losses.append(loss.item())
+            if pin and step % 100 == 99:
+                # hand cached but unused GPU blocks back: on an 8 GB card the cache fragments over an epoch and a
+                # large allocation (ball query sort, ~1 GB) can fail although memory is "reserved" (OOM seen in mu_v1)
+                torch.cuda.empty_cache()
             if step % 10 == 0 or step == steps_per_epoch - 1:
                 # allocated = tensors in use, reserved = held by PyTorch's allocator (nvidia-smi shows even more)
                 mem = (f" | GPU peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB allocated, "
@@ -306,6 +310,8 @@ def main() -> None:
         # validation after every epoch; one JSON line per epoch goes to log.jsonl (used for plots / docs)
         t1 = time.time()
         val = evaluate(model, val_dl, device, amp_dtype)
+        if pin:
+            torch.cuda.empty_cache()
         rec = {"epoch": epoch, "train_mse": float(np.mean(losses)), **val,
                "train_seconds": round(t_train, 1), "val_seconds": round(time.time() - t1, 1), **gpu_mem}
         with open(run_dir / "log.jsonl", "a", encoding="utf-8") as f:

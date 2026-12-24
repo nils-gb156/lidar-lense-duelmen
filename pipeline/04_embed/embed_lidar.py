@@ -11,6 +11,11 @@ reproducible. Patches with fewer than 1,000 points are skipped (same rule as in 
 Rule 3 (CLAUDE.md): use the val split for development; embed the test split only for the
 final evaluation, after all settings are fixed.
 
+Area: --area (default duelmen) is the area of the patches that are embedded (and of their DOP embeddings),
+see pipeline/paths.py; the checkpoint is taken from data/models/ for every area. The split "all" embeds
+every patch of the area: use it for an area the model was not trained in (e.g. a Muenster-trained model
+on Duelmen). The output goes to the embeddings folder of the area that was embedded.
+
 Input:  data/models/<run>/best.pt (or --ckpt)                              from train.py
         data/processed/patch_points/, dop_image_embeddings_<teacher>  (see dataset.py)
 Output: data/embeddings/lidar_embeddings_<run>_<split>.npz   ids (patch_id), emb (N x 1024, L2-normalised)
@@ -20,6 +25,7 @@ Usage:
     python pipeline/04_embed/embed_lidar.py                         # dl_v1, val split
     python pipeline/04_embed/embed_lidar.py --run dl_v1 --split val --batch-size 8
     python pipeline/04_embed/embed_lidar.py --run dl_v1 --split test  # final evaluation only
+    python pipeline/04_embed/embed_lidar.py --run mu_v1 --area duelmen --split all   # Muenster model on Duelmen
 """
 
 import argparse
@@ -36,19 +42,19 @@ from torch.utils.data import DataLoader
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pipeline" / "03_finetune"))
-from dataset import POINTS_DIR, PatchPointDataset  # noqa: E402
+sys.path.insert(0, str(ROOT / "pipeline"))
+from dataset import PatchPointDataset  # noqa: E402
 from openshape_loader import OPENSHAPE_DIR, build_model  # noqa: E402
-
-MODELS_DIR = ROOT / "data" / "models"
-OUT_DIR = ROOT / "data" / "embeddings"
+from paths import add_area_argument, get_paths  # noqa: E402
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_area_argument(ap)
     ap.add_argument("--run", default="dl_v1", help="run folder in data/models/")
     ap.add_argument("--ckpt", default=None, help="checkpoint path (default: data/models/<run>/best.pt)")
-    ap.add_argument("--split", default="val", choices=["train", "val", "test"])
-    ap.add_argument("--points-dir", default=str(POINTS_DIR))
+    ap.add_argument("--split", default="val", choices=["train", "val", "test", "all"])
+    ap.add_argument("--points-dir", default=None, help="point arrays (default: of --area)")
     ap.add_argument("--emb", default=None, help="DOP embeddings of the teacher (default: from the checkpoint)")
     ap.add_argument("--openshape-dir", default=str(OPENSHAPE_DIR))
     ap.add_argument("--batch-size", type=int, default=8)
@@ -56,6 +62,8 @@ def main() -> None:
     ap.add_argument("--force", action="store_true", help="overwrite existing output")
     args = ap.parse_args()
 
+    P = get_paths(args.area)
+    MODELS_DIR, OUT_DIR = P.models_dir, P.embeddings_dir
     ckpt_path = Path(args.ckpt) if args.ckpt else MODELS_DIR / args.run / "best.pt"
     out_npz = OUT_DIR / f"lidar_embeddings_{args.run}_{args.split}.npz"
     out_meta = out_npz.with_suffix(".meta.json")
@@ -64,6 +72,7 @@ def main() -> None:
         return
     if args.split == "test":
         print("NOTE: test split -> only for the final evaluation (CLAUDE.md rule 3)")
+    print(f"area: {args.area}, output: {OUT_DIR.relative_to(P.root)}")
 
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cmeta = ck["meta"]
@@ -73,6 +82,7 @@ def main() -> None:
     ds = PatchPointDataset(
         args.split,
         points_dir=args.points_dir,
+        area=args.area,
         teacher=cmeta["target_backbone"],  # also stored by older checkpoints (dl_v1, dl_v2)
         emb_file=args.emb,
         n_points=cmeta["n_points"],
@@ -116,7 +126,9 @@ def main() -> None:
     meta = {
         "backbone": f"lidar_{args.run}",
         "family": "lidar",
+        "area": args.area,
         "split": args.split,
+        "trained_in_area": cmeta.get("area", "duelmen"),
         "checkpoint": str(ckpt_path.relative_to(ROOT)) if ckpt_path.is_relative_to(ROOT) else str(ckpt_path),
         "checkpoint_epoch": ck.get("epoch"),
         "checkpoint_val": ck.get("val"),

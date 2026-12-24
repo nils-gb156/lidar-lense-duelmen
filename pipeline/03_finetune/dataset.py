@@ -26,11 +26,18 @@ The image itself is not loaded: the CLIP teacher is frozen, so its embeddings ar
 
 Teachers (see TEACHERS): georsclip_vith14 (default), openclip_vith14.
 
+Area: --area / area= (default duelmen) selects the study area whose point arrays and DOP embeddings are
+used, see pipeline/paths.py. Duelmen: data/..., other areas: data/<area>/... The split "all" returns every patch
+of the area regardless of its split column (deterministic points, like val/test); it is meant for embedding
+an area the model was never trained on (embed_lidar.py), not for training.
+
 Input:  data/processed/patch_points/  (index.parquet, <tile>_xyz.npy, meta.json)  from make_patch_points.py
         data/embeddings/dop_image_embeddings_<teacher>.npz (+ .meta.json)  from embed_<family>.py
+        (paths for duelmen; data/<area>/... for another area)
 """
 
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -38,9 +45,8 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-ROOT = Path(__file__).resolve().parents[2]
-POINTS_DIR = ROOT / "data" / "processed" / "patch_points"
-EMB_DIR = ROOT / "data" / "embeddings"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # pipeline/ for paths.py
+from paths import DEFAULT_AREA, get_paths  # noqa: E402
 
 # teacher name -> CLIP model its embeddings must come from (checked when loading, CLAUDE.md rule 1)
 TEACHERS = {
@@ -54,9 +60,9 @@ RGB_VALUE = 0.4
 MIN_POINTS = 1_000
 
 
-def teacher_file(teacher: str) -> Path:
-    """Default DOP embedding file of a teacher."""
-    return EMB_DIR / f"dop_image_embeddings_{teacher}.npz"
+def teacher_file(teacher: str, area: str = DEFAULT_AREA) -> Path:
+    """Default DOP embedding file of a teacher in an area."""
+    return get_paths(area).embeddings_dir / f"dop_image_embeddings_{teacher}.npz"
 
 
 class PatchPointDataset(Dataset):
@@ -69,7 +75,7 @@ class PatchPointDataset(Dataset):
     def __init__(
         self,
         split: str,
-        points_dir: Path | str = POINTS_DIR,
+        points_dir: Path | str | None = None,
         teacher: str = DEFAULT_TEACHER,
         emb_file: Path | str | None = None,
         n_points: int = N_POINTS,
@@ -78,16 +84,18 @@ class PatchPointDataset(Dataset):
         rot_copies: int = 1,
         seed: int = 0,
         limit: int | None = None,
+        area: str = DEFAULT_AREA,
     ):
-        if split not in ("train", "val", "test"):
-            raise ValueError(f"split must be train, val or test, got {split!r}")
+        if split not in ("train", "val", "test", "all"):
+            raise ValueError(f"split must be train, val, test or all, got {split!r}")
         if rot_copies not in (1, 4):
             raise ValueError(f"rot_copies must be 1 or 4, got {rot_copies!r}")
         if teacher not in TEACHERS:
             raise ValueError(f"teacher must be one of {list(TEACHERS)}, got {teacher!r}")
         self.split = split
+        self.area = area
         self.teacher = teacher
-        self.points_dir = Path(points_dir)
+        self.points_dir = Path(points_dir) if points_dir else get_paths(area).points_dir
         self.n_points = n_points
         self.scale_m = scale_m
         self.rgb_value = rgb_value
@@ -99,7 +107,7 @@ class PatchPointDataset(Dataset):
 
         # targets (teacher vectors) + CLIP consistency check (CLAUDE.md rule 1): refuse to start if the
         # embedding file was not made with the chosen teacher, so the student can never learn a mixed-up target space
-        emb_file = Path(emb_file) if emb_file else teacher_file(teacher)
+        emb_file = Path(emb_file) if emb_file else teacher_file(teacher, area)
         self.emb_meta = json.loads(emb_file.with_suffix(".meta.json").read_text(encoding="utf-8"))
         for k, v in TEACHERS[teacher].items():
             if self.emb_meta.get(k) != v:
@@ -111,7 +119,7 @@ class PatchPointDataset(Dataset):
         # file, the start row and the number of points in that file, and the split
         index = pd.read_parquet(self.points_dir / "index.parquet")
         self.points_meta = json.loads((self.points_dir / "meta.json").read_text(encoding="utf-8"))
-        sel = index[index["split"] == split]
+        sel = index if split == "all" else index[index["split"] == split]
         n_split = len(sel)
         sel = sel[sel["count"] >= MIN_POINTS]
         n_few = n_split - len(sel)
@@ -126,7 +134,7 @@ class PatchPointDataset(Dataset):
         self.starts = sel["start"].to_numpy(np.int64)
         self.counts = sel["count"].to_numpy(np.int64)
         self.targets = torch.from_numpy(emb["emb"][[row_of[p] for p in self.patch_ids]].astype(np.float32))
-        self.stats = {"split": split, "patches_in_split": n_split, "skipped_few_points": n_few,
+        self.stats = {"area": area, "split": split, "patches_in_split": n_split, "skipped_few_points": n_few,
                       "skipped_no_target": n_no_target, "used": len(sel),
                       "rot_copies": self.rot_copies, "samples_per_epoch": len(sel) * self.rot_copies}
 
@@ -178,6 +186,7 @@ class PatchPointDataset(Dataset):
     def metadata(self) -> dict:
         """Settings to store in checkpoints and embedding files (CLAUDE.md rule 4)."""
         return {
+            "area": self.area,
             "teacher": self.teacher,
             "clip_arch": self.emb_meta.get("clip_arch"),
             "clip_pretrained": self.emb_meta.get("clip_pretrained"),

@@ -4,12 +4,15 @@ Encodes a text query with the same backbone the image embeddings were made with
 (family and variant are read from the embedding metadata), ranks all patches by
 cosine similarity and saves a contact sheet of the top hits.
 
+Area: --area (default duelmen) selects the data folders, see pipeline/paths.py (data/<area>/... for others).
+
 Input:  data/embeddings/dop_image_embeddings_<backbone>.npz (+ .meta.json)  from embed_<family>.py
         data/patches/patch_index.parquet, data/patches/thumbs/
 Output: data/embeddings/search/<backbone>/<query>.png    contact sheet of the top-k thumbnails
 
 Usage:
     python pipeline/04_embed/search_dop.py "wind turbine"
+    python pipeline/04_embed/search_dop.py "lake" "roundabout" -k 10 --area muenster
     python pipeline/04_embed/search_dop.py "solar panels" "forest" -k 24 --backbone georsclip_vith14
     python pipeline/04_embed/search_dop.py "church" --emb data/embeddings/dop_image_embeddings_georsclip_vith14_test.npz
 """
@@ -22,28 +25,25 @@ from pathlib import Path
 
 import clip_backbones
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # pipeline/ for paths.py
+from paths import add_area_argument, get_paths  # noqa: E402
+
 import geopandas as gpd
 import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-ROOT = clip_backbones.ROOT
-PATCH_INDEX = ROOT / "data" / "patches" / "patch_index.parquet"
-THUMB_DIR = ROOT / "data" / "patches" / "thumbs"
-EMB_DIR = ROOT / "data" / "embeddings"
-OUT_DIR = EMB_DIR / "search"
-
 PROMPT_TEMPLATE = "an aerial photo of {}"
 
 
-def contact_sheet(rows, cols: int, thumb: int, path: Path) -> None:
+def contact_sheet(rows, cols: int, thumb: int, path: Path, thumb_dir: Path) -> None:
     label_h = 14
     n_rows = -(-len(rows) // cols)
     sheet = Image.new("RGB", (cols * thumb, n_rows * (thumb + label_h)), "white")
     draw = ImageDraw.Draw(sheet)
     for i, (tile, pid, score) in enumerate(rows):
         x, y = (i % cols) * thumb, (i // cols) * (thumb + label_h)
-        with Image.open(THUMB_DIR / tile / f"{pid}.jpg") as im:
+        with Image.open(thumb_dir / tile / f"{pid}.jpg") as im:
             sheet.paste(im.convert("RGB").resize((thumb, thumb)), (x, y + label_h))
         draw.text((x + 2, y + 1), f"{score:.3f} {pid[-11:]}", fill="black")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,6 +52,7 @@ def contact_sheet(rows, cols: int, thumb: int, path: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_area_argument(ap)
     ap.add_argument("queries", nargs="+", help="text queries, e.g. 'wind turbine'")
     ap.add_argument("-k", type=int, default=12, help="number of hits (default 12)")
     ap.add_argument("--backbone", default="georsclip_vith14",
@@ -59,6 +60,11 @@ def main() -> None:
     ap.add_argument("--emb", type=Path, help="embeddings file, overrides --backbone")
     ap.add_argument("--no-template", action="store_true", help=f"use the query as is, not '{PROMPT_TEMPLATE}'")
     args = ap.parse_args()
+
+    P = get_paths(args.area)
+    PATCH_INDEX, THUMB_DIR, EMB_DIR = P.patch_index, P.thumbs_dir, P.embeddings_dir
+    OUT_DIR = EMB_DIR / "search"
+    print(f"area: {args.area}")
 
     emb_path = args.emb or EMB_DIR / f"dop_image_embeddings_{args.backbone}.npz"
     meta_path = emb_path.with_suffix(".meta.json")
@@ -90,7 +96,7 @@ def main() -> None:
             print(f"{rank:3d}  {s[i]:.3f}  {ids[i]}  E {c.x:.0f} N {c.y:.0f}")
         slug = re.sub(r"[^a-z0-9]+", "_", q.lower()).strip("_")
         out = OUT_DIR / meta["backbone"] / f"{slug}.png"
-        contact_sheet([(tiles[i], ids[i], s[i]) for i in top], cols=4, thumb=128, path=out)
+        contact_sheet([(tiles[i], ids[i], s[i]) for i in top], cols=4, thumb=128, path=out, thumb_dir=THUMB_DIR)
         print(f"contact sheet: {out}")
 
 

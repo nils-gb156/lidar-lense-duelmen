@@ -40,11 +40,17 @@ so the run stays consistent; --epochs is the TOTAL number of epochs (30 = until 
 repeats that epoch. Not restored: the random state (the continued epochs use seed + start epoch), so a resumed run
 is not bit-identical to an uninterrupted one.
 
+Area: --area (default duelmen) selects the study area whose train and val splits are used (point arrays and
+DOP embeddings under data/ for duelmen, data/<area>/ otherwise, see pipeline/paths.py). Muenster has only train
+and val (85 / 15), so a Muenster-trained model never sees Duelmen. Run folders stay in data/models/ for all areas.
+
 Hyperparameter defaults are starting values, not tuned.
 
 Usage:
     # quick test on the laptop (MX550): few patches, small batch
     python pipeline/03_finetune/train.py --run-name smoke --limit-train 64 --limit-val 32 --batch-size 2 --epochs 2 --workers 0
+    # train on Muenster (train for learning, val for model selection)
+    python pipeline/03_finetune/train.py --area muenster --run-name mu_v1 --epochs 15 --batch-size 16 --workers 8
     # experiments (training PC)
     python pipeline/03_finetune/train.py --run-name dl_v2_openclip --teacher openclip_vith14 --epochs 15 --batch-size 16 --workers 8
     python pipeline/03_finetune/train.py --run-name plain --rot-copies 1 --batch-size 16 --workers 8
@@ -67,7 +73,9 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dataset import DEFAULT_TEACHER, POINTS_DIR, TEACHERS, PatchPointDataset, teacher_file  # noqa: E402
+from dataset import DEFAULT_TEACHER, TEACHERS, PatchPointDataset, teacher_file  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # pipeline/ for paths.py
+from paths import AREAS, DEFAULT_AREA, get_paths  # noqa: E402
 from openshape_loader import BACKBONE_DIM, OPENSHAPE_DIR, OPENSHAPE_MODEL, build_model  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -147,7 +155,9 @@ def main() -> None:
     ap.add_argument("--limit-train", type=int, default=None, help="only the first N train patches (tests)")
     ap.add_argument("--limit-val", type=int, default=None, help="only the first N val patches (tests)")
     ap.add_argument("--out-dir", default=str(MODELS_DIR), help="parent folder of the run folders")
-    ap.add_argument("--points-dir", default=str(POINTS_DIR))
+    ap.add_argument("--area", default=DEFAULT_AREA, choices=AREAS,
+                    help=f"study area of the train / val data (default {DEFAULT_AREA}), see pipeline/paths.py")
+    ap.add_argument("--points-dir", default=None, help="point arrays (default: of --area)")
     ap.add_argument("--emb", default=None, help="DOP embedding file (default: the file of --teacher)")
     ap.add_argument("--openshape-dir", default=str(OPENSHAPE_DIR))
     args = ap.parse_args()
@@ -167,6 +177,7 @@ def main() -> None:
                 if getattr(args, k) is not None:  # None = not given on the command line (emb), nothing to report
                     print(f"resume: {k} = {old_config['args'][k]!r} from config.json (command line: {getattr(args, k)!r})")
                 setattr(args, k, old_config["args"][k])
+        args.area = old_config["args"].get("area", DEFAULT_AREA)  # runs from before --area: duelmen
         # full unpickling is fine here: last.pt is our own file
         resume_ckpt = torch.load(run_dir / "last.pt", map_location="cpu", weights_only=False)
         if "opt" not in resume_ckpt:
@@ -174,7 +185,9 @@ def main() -> None:
     # never overwrite the checkpoints of an earlier run by accident
     elif (run_dir / "best.pt").exists() or (run_dir / "last.pt").exists():
         sys.exit(f"{run_dir} already has a checkpoint; use another --run-name (or --resume to continue it)")
-    args.emb = args.emb or str(teacher_file(args.teacher))  # store the path actually used in config.json
+    # store the paths actually used in config.json
+    args.points_dir = args.points_dir or str(get_paths(args.area).points_dir)
+    args.emb = args.emb or str(teacher_file(args.teacher, args.area))
     start_epoch = resume_ckpt["epoch"] + 1 if resume_ckpt else 0
     if start_epoch >= args.epochs:
         sys.exit(f"run already has {start_epoch} epochs, --epochs {args.epochs} gives nothing to do (raise --epochs)")
@@ -190,7 +203,7 @@ def main() -> None:
 
     # data: train for learning, val for model selection. The test split is never loaded here (CLAUDE.md rule 3).
     # Only the val set is deterministic (fixed points per patch); train gets new random points every epoch.
-    ds_kw = dict(points_dir=args.points_dir, teacher=args.teacher, emb_file=args.emb, seed=args.seed)
+    ds_kw = dict(points_dir=args.points_dir, teacher=args.teacher, emb_file=args.emb, seed=args.seed, area=args.area)
     train_ds = PatchPointDataset("train", rot_copies=args.rot_copies, limit=args.limit_train, **ds_kw)
     val_ds = PatchPointDataset("val", limit=args.limit_val, **ds_kw)
     print(f"teacher: {args.teacher}")
@@ -242,7 +255,7 @@ def main() -> None:
         "loss": "MSE to the L2-normalised target, summed over dimensions (= MSE * dim = |y - t|^2)",
         "train_patches": len(train_ds),
         "val_patches": len(val_ds),
-        "split_source": "data/patches/patch_index.parquet (make_split.py)",
+        "split_source": f"{get_paths(args.area).patch_index.relative_to(get_paths(args.area).root).as_posix()} (make_split.py)",
         "amp": "bf16" if use_bf16 else "off",
         **mean_baseline,
     }
